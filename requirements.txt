@@ -1,6 +1,6 @@
-python-telegram-bot
-requests
+python-telegram-bot==22.8
+requests==2.34.2
 beautifulsoup4==4.9.3
-lxml
-psycopg2-binary
-python-dotenv
+lxml==6.2.1
+psycopg2-binary==2.9.13
+python-dotenv==1.2.4
