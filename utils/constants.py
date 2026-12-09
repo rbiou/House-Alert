@@ -1,13 +1,7 @@
 """
 constants.py
 
-Shared message templates.
+Shared URL templates and formatting constants.
 """
 
-NOTIFICATION_CONTENT = '''\
-🆕 Agence : {provider}
-🏡 [{address}](https://maps.google.com/maps?q={addressLink})
-📐 Taille : {size}
-💴 Prix : {price}
-🔗 [Voir l'annonce...👆]({url})
-'''
+GOOGLE_MAPS_URL = "https://maps.google.com/maps?q={address_link}"

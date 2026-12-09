@@ -6,15 +6,11 @@ Scraper for In'li real estate agency.
 
 from io import BytesIO
 import re
-import urllib.parse
 from traceback import print_exc
-from urllib.request import Request, urlopen
 
 import psycopg2.extensions
 import requests
-from bs4 import BeautifulSoup
 
-from utils.constants import NOTIFICATION_CONTENT
 from utils.db import is_notified, mark_notified
 from utils.http import fetch
 from utils.notify import send_notification
@@ -84,7 +80,8 @@ async def notify_inli_results(conn: psycopg2.extensions.connection) -> None:
             # FRAGILE: images are in <div class="advert-page-images"> on the detail page
             # Images are fetched via the `requests` library (not urllib) to get binary content for Telegram
             house_details = fetch(url)
-            address = 'Paris'
+            postal_match = re.search(r'\b(75\d{3})\b', url)
+            address = f'Paris ({postal_match.group(1)})' if postal_match else 'Paris'
 
             images_div = house_details.find('div', {'class': 'advert-page-images'})
             images = []
@@ -98,15 +95,14 @@ async def notify_inli_results(conn: psycopg2.extensions.connection) -> None:
 
             if check_price_in_range(price, size):
                 log(f"New listing: {PROVIDER} - {address} - {size} - {price} => {url}", domain=PROVIDER)
-                content = NOTIFICATION_CONTENT.format(
+                await send_notification(
                     provider=PROVIDER,
-                    price=price,
                     address=address,
-                    addressLink=urllib.parse.quote(address, safe='/'),
                     size=size,
+                    price=price,
                     url=url,
+                    images=images,
                 )
-                await send_notification(content, images)
                 mark_notified(db_cursor, conn, item_id, PROVIDER)
             else:
                 log(f"Not in price/size range. Size: {size}; Price: {price}")

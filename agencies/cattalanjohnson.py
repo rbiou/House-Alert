@@ -5,12 +5,10 @@ Scraper for Cattalan Johnson real estate agency.
 """
 
 import re
-import urllib.parse
 from traceback import print_exc
 
 import psycopg2.extensions
 
-from utils.constants import NOTIFICATION_CONTENT
 from utils.db import is_notified, mark_notified
 from utils.http import fetch
 from utils.notify import send_notification
@@ -91,15 +89,14 @@ async def notify_cattalanjohnson_results(conn: psycopg2.extensions.connection) -
 
             if check_price_in_range(price, size):
                 log(f"New listing: {PROVIDER} - {address} - {size} - {price} => {url}", domain=PROVIDER)
-                content = NOTIFICATION_CONTENT.format(
+                await send_notification(
                     provider=PROVIDER,
-                    price=price,
                     address=address,
-                    addressLink=urllib.parse.quote(address, safe='/'),
                     size=size,
+                    price=price,
                     url=url,
+                    images=images,
                 )
-                await send_notification(content, images)
                 mark_notified(db_cursor, conn, item_id, PROVIDER)
             else:
                 log(f"Not in price/size range. Size: {size}; Price: {price}")
