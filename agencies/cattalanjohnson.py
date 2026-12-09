@@ -12,14 +12,14 @@ import psycopg2.extensions
 from utils.db import is_notified, mark_notified
 from utils.http import fetch
 from utils.notify import send_notification
-from utils.utils import log, check_price_in_range
+from utils.utils import MAX_PRICE, MIN_SIZE, log, check_price_in_range
 
 PROVIDER = 'Cattalan Johnson'
 URL = (
     'https://www.cattalanjohnson.com/fr/recherche.aspx?meuble=-1&nbChambre='
     '&cp=75001,75002,75003,75004,75005,75006,'
     '75007,75008,75009,75010,75011,75012,75013,75014,75015,75016,75017,75018,75019,'
-    '75020&pxmin=0&pxmax=1500&surfacemin=25&surfacemax=0#container'
+    f'75020&pxmin=0&pxmax={MAX_PRICE}&surfacemin={MIN_SIZE}&surfacemax=0#container'
 )
 
 

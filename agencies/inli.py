@@ -14,12 +14,12 @@ import requests
 from utils.db import is_notified, mark_notified
 from utils.http import fetch
 from utils.notify import send_notification
-from utils.utils import log, check_price_in_range
+from utils.utils import MAX_PRICE, MIN_SIZE, log, check_price_in_range
 
 PROVIDER = 'Inli'
 URL = (
     'https://www.inli.fr/locations/offres/paris-departement_d:75/'
-    '?price_min=0&price_max=1500&area_min=25&area_max=200'
+    f'?price_min=0&price_max={MAX_PRICE}&area_min={MIN_SIZE}&area_max=200'
     '&room_min=0&room_max=5&bedroom_min=0&bedroom_max=5&lat=&lng=&zoom=&radius='
 )
 

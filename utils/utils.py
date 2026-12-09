@@ -9,15 +9,20 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-# Rental criteria: (minimum size in m², maximum price in €)
+# Rental criteria: (minimum size in m², maximum price in €) based on 36 €/m²
 # A listing is a match if it fits any of these brackets.
 TARGET_HOUSES = [
     {"price": 900.0,  "sizeMin": 25.0},
-    {"price": 1100.0, "sizeMin": 30.0},
-    {"price": 1200.0, "sizeMin": 35.0},
-    {"price": 1300.0, "sizeMin": 40.0},
-    {"price": 1500.0, "sizeMin": 50.0},
+    {"price": 1080.0, "sizeMin": 30.0},
+    {"price": 1260.0, "sizeMin": 35.0},
+    {"price": 1440.0, "sizeMin": 40.0},
+    {"price": 1620.0, "sizeMin": 45.0},
+    {"price": 1800.0, "sizeMin": 50.0},
+    {"price": 1980.0, "sizeMin": 55.0},
 ]
+
+MIN_SIZE = int(min(house["sizeMin"] for house in TARGET_HOUSES))
+MAX_PRICE = int(max(house["price"] for house in TARGET_HOUSES))
 
 
 def log(message: str = "Log", domain: str = "app") -> None:
@@ -53,6 +58,9 @@ def check_price_in_range(price: float | str, size: float | str) -> bool:
     """
     price_val = parse_price(price)
     size_val = parse_size(size)
+
+    if price_val <= 0 or size_val <= 0:
+        return False
 
     for house in TARGET_HOUSES:
         if size_val >= house["sizeMin"] and price_val <= house["price"]:

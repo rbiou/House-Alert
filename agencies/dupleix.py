@@ -12,13 +12,13 @@ import psycopg2.extensions
 from utils.db import is_notified, mark_notified
 from utils.http import fetch
 from utils.notify import send_notification
-from utils.utils import log, check_price_in_range
+from utils.utils import MAX_PRICE, MIN_SIZE, log, check_price_in_range
 
 PROVIDER = 'Agence Dupleix'
 URL = (
     'https://www.dupleix.com/index.php?action=searchresults&sortby=prix&sorttype=ASC&ref='
-    '&type=Location&bien=Appartements&Villes=PARIS&prix-min=&prix-max=1500&Nbre_pieces-min='
-    '&Nbre_pieces-max=&Nbre_ch-min=&Nbre_ch-max=&Surface_h-min=25&Surface_h-max='
+    f'&type=Location&bien=Appartements&Villes=PARIS&prix-min=&prix-max={MAX_PRICE}&Nbre_pieces-min='
+    f'&Nbre_pieces-max=&Nbre_ch-min=&Nbre_ch-max=&Surface_h-min={MIN_SIZE}&Surface_h-max='
     '&surface_t-min=&surface_t-max='
 )
 PREFIX_URL = 'https://www.dupleix.com/'

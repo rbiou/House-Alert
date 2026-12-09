@@ -12,11 +12,11 @@ import psycopg2.extensions
 from utils.db import is_notified, mark_notified
 from utils.http import fetch
 from utils.notify import send_notification
-from utils.utils import log, check_price_in_range
+from utils.utils import MAX_PRICE, MIN_SIZE, log, check_price_in_range
 
 PROVIDER = 'Crédit Agricole Immobilier'
 URL = (
-    'https://www.ca-immobilier.fr/louer/recherche?minarea=25&maxprice=1500&sortby='
+    f'https://www.ca-immobilier.fr/louer/recherche?minarea={MIN_SIZE}&maxprice={MAX_PRICE}&sortby='
     '&codes=75000%3Aparis%3A75056&sections=location&types=appartment'
     '&zones=&distance=0&displayMode=mosaic'
 )
