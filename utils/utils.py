@@ -20,15 +20,15 @@ from utils.parsing import (
 
 # ── Search criteria (edit directly here) ─────────────────────────────────────
 # Continuous rent-per-m² rule (replaces discrete 5 m² step brackets so e.g.
-# a 44 m² flat at 1 500 € = 34.1 €/m² is properly matched).
+# a 44 m² flat at 1 380 € = 31.4 €/m² is properly matched).
 MIN_SIZE: int = 25              # Minimum surface in m²
 MAX_SIZE: int | None = None     # Optional upper surface limit in m² (None = no limit)
 MAX_PRICE: int = 1980           # Absolute monthly rent ceiling in €
-MAX_PRICE_PER_SQM: float = 36.0 # Maximum rent per m² (€/m²)
+MAX_PRICE_PER_SQM: float = 32.0 # Maximum rent per m² (€/m²)
 
 # Optional fine-grained filters (set to None / empty set to disable)
-ALLOWED_ARRONDISSEMENTS: set[int] | None = None  # e.g. {9, 10, 11, 12, 15} or None for all Paris
-EXCLUDED_ARRONDISSEMENTS: set[int] = set()       # e.g. {16, 18}
+ALLOWED_ARRONDISSEMENTS: set[int] | None = None    # e.g. {9, 10, 11, 12, 15} or None for all Paris
+EXCLUDED_ARRONDISSEMENTS: set[int] = {13, 18, 19, 20}
 FURNISHED: bool | None = None                    # True = meublé, False = non meublé, None = both
 MIN_ROOMS: int | None = None                     # e.g. 2 for T2+, None = any
 MAX_ROOMS: int | None = None                     # e.g. 4, None = any

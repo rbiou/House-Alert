@@ -73,11 +73,11 @@ All search criteria live directly at the top of [`utils/utils.py`](utils/utils.p
 MIN_SIZE: int = 25              # Minimum surface in m²
 MAX_SIZE: int | None = None     # Optional upper surface limit in m² (None = no limit)
 MAX_PRICE: int = 1980           # Absolute monthly rent ceiling in €
-MAX_PRICE_PER_SQM: float = 36.0 # Maximum rent per m² (€/m²)
+MAX_PRICE_PER_SQM: float = 32.0 # Maximum rent per m² (€/m²)
 
 # Optional fine-grained filters (set to None / empty set to disable)
-ALLOWED_ARRONDISSEMENTS: set[int] | None = None  # e.g. {9, 10, 11, 12, 15}
-EXCLUDED_ARRONDISSEMENTS: set[int] = set()       # e.g. {16, 18}
+ALLOWED_ARRONDISSEMENTS: set[int] | None = None        # e.g. {9, 10, 11, 12, 15}
+EXCLUDED_ARRONDISSEMENTS: set[int] = {13, 18, 19, 20}  # Excluded arrondissements by default
 FURNISHED: bool | None = None                    # True = meublé, False = vide, None = both
 MIN_ROOMS: int | None = None                     # e.g. 2 for T2+
 MAX_ROOMS: int | None = None
@@ -90,9 +90,9 @@ A listing matches when:
 1. `size >= MIN_SIZE` (and `<= MAX_SIZE` if set)
 2. `price <= MAX_PRICE`
 3. `price / size <= MAX_PRICE_PER_SQM`
-4. Every optional filter (`ALLOWED_ARRONDISSEMENTS`, `FURNISHED`, `MIN_ROOMS`, `EXCLUDED_DPE`, etc.) is satisfied whenever that attribute is present on the listing.
+4. Every optional filter (`ALLOWED_ARRONDISSEMENTS`, `EXCLUDED_ARRONDISSEMENTS`, `FURNISHED`, `MIN_ROOMS`, `EXCLUDED_DPE`, etc.) is satisfied whenever that attribute is present on the listing.
 
-> **Why continuous?** Unlike 5 m² step brackets, a 44 m² flat at 1 500 € (`34,1 €/m²`) is immediately matched instead of being dropped by a 40 m² / 1 440 € threshold.
+> **Why continuous?** Unlike 5 m² step brackets, a 44 m² flat at 1 380 € (`31,4 €/m²`) is immediately matched instead of being dropped by a 40 m² / 1 280 € threshold.
 
 ---
 
