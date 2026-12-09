@@ -89,7 +89,7 @@ async def notify_inli_results(conn: psycopg2.extensions.connection) -> None:
                 img_tags = images_div.find_all('img') if images_div else []
 
             images = []
-            for img_tag in img_tags[:5]:
+            for img_tag in img_tags[:2]:
                 src = img_tag.get('src', '').strip()
                 if src:
                     try:

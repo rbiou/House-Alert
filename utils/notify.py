@@ -30,10 +30,10 @@ if not TELEGRAM_KEY or not CHAT_ID:
 
 _API_BASE = f"https://api.telegram.org/bot{TELEGRAM_KEY}"
 _MAX_RETRIES = 3
-_MAX_PHOTOS = 5
+_MAX_PHOTOS = 2
 _REQUEST_TIMEOUT = 30
 _MAP_WIDTH = 600
-_MAP_HEIGHT = 200
+_MAP_HEIGHT = 180
 
 
 def _detect_image_meta(data: bytes, name: str) -> tuple[str, bytes, str]:
@@ -79,8 +79,8 @@ def build_rich_message(
 
     Layout (top to bottom):
       1. Large H1 heading: ``🆕 <provider>``
-      2. Single photo or swipeable ``slideshow`` carousel (up to 5 photos)
-      3. Clean ``blockquote`` with price, surface (€/m²), and location
+      2. Single photo or compact 2-photo side-by-side ``collage``
+      3. Clean 3-line summary (location, surface, price + €/m²)
       4. Compact embedded minimap when coordinates are available
       5. Full-width centered primary button (``Voir l'annonce``) via ``reply_markup``
     """
@@ -108,25 +108,21 @@ def build_rich_message(
     if len(photo_blocks) == 1:
         blocks.append(photo_blocks[0])
     elif len(photo_blocks) >= 2:
-        blocks.append({"type": "slideshow", "blocks": photo_blocks})
+        blocks.append({"type": "collage", "blocks": photo_blocks})
 
-    specs_line: list[str | dict] = [
-        "💶 ",
-        {"type": "bold", "text": str(price)},
-        "  ·  📐 ",
+    info_text: list[str | dict] = [
+        "📍 ",
+        {"type": "bold", "text": str(address)},
+        "\n📐 ",
         {"type": "bold", "text": str(size)},
+        "\n💶 ",
+        {"type": "bold", "text": str(price)},
     ]
     price_per_sqm = _format_price_per_sqm(price, size)
     if price_per_sqm:
-        specs_line.append(f"  ({price_per_sqm})")
+        info_text.append(f" ({price_per_sqm})")
 
-    blocks.append({
-        "type": "blockquote",
-        "blocks": [
-            {"type": "paragraph", "text": specs_line},
-            {"type": "paragraph", "text": f"📍 {address}"},
-        ],
-    })
+    blocks.append({"type": "paragraph", "text": info_text})
 
     if coords is not None:
         lat, lon, zoom = coords
@@ -213,16 +209,15 @@ async def _send_html_fallback(
 ) -> None:
     """Fallback to standard HTML sendMessage + full-width primary button if sendRichMessage fails."""
     price_per_sqm = _format_price_per_sqm(price, size)
-    specs_line = f"💶 <b>{html.escape(str(price))}</b>  ·  📐 <b>{html.escape(str(size))}</b>"
+    price_line = f"💶 <b>{html.escape(str(price))}</b>"
     if price_per_sqm:
-        specs_line += f"  ({html.escape(price_per_sqm)})"
+        price_line += f" ({html.escape(price_per_sqm)})"
 
     text = (
         f"<b>🆕 {html.escape(provider)}</b>\n\n"
-        f"<blockquote>"
-        f"{specs_line}\n"
-        f"📍 {html.escape(address)}"
-        f"</blockquote>"
+        f"📍 <b>{html.escape(address)}</b>\n"
+        f"📐 <b>{html.escape(str(size))}</b>\n"
+        f"{price_line}"
     )
     payload = {
         "chat_id": CHAT_ID,
