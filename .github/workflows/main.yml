@@ -3,13 +3,28 @@ name: Run House-Alert
 on:
   schedule:
     - cron: '*/10 * * * *'  # Every 10 minutes
-  workflow_dispatch:  # Allows manual trigger from the GitHub Actions UI
+  workflow_dispatch:  # Manual trigger from the GitHub Actions UI
     inputs:
       preview:
-        description: 'Send 3 live sample notifications without touching the DB'
+        description: 'Send up to 3 live sample notifications without touching the DB'
         required: false
         default: false
         type: boolean
+      dry_run:
+        description: 'Run scrapers and print matches without DB writes or Telegram alerts'
+        required: false
+        default: false
+        type: boolean
+      health_report:
+        description: 'Send a Telegram health report of all agencies from DB history'
+        required: false
+        default: false
+        type: boolean
+      agency:
+        description: 'Optional comma-separated agency slugs to run (e.g. laforet,inli)'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   run:
@@ -30,14 +45,21 @@ jobs:
           python -m pip install --upgrade pip
           pip install --prefer-binary -r requirements.txt
 
-      - name: Run scraper
+      - name: Run House-Alert
         env:
           DB_URI: ${{ secrets.DB_URI }}
           TELEGRAM_KEY: ${{ secrets.TELEGRAM_KEY }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
         run: |
-          if [ "${{ inputs.preview }}" = "true" ]; then
-            python main.py --preview
-          else
-            python main.py
+          ARGS=()
+          if [ "${{ inputs.health_report }}" = "true" ]; then
+            ARGS+=(--health-report)
+          elif [ "${{ inputs.preview }}" = "true" ]; then
+            ARGS+=(--preview)
+          elif [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS+=(--dry-run)
           fi
+          if [ -n "${{ inputs.agency }}" ]; then
+            ARGS+=(--agency "${{ inputs.agency }}")
+          fi
+          python main.py "${ARGS[@]}"

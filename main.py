@@ -1,147 +1,417 @@
 """
 main.py
 
-Entry point: opens a DB connection, runs all agency scrapers, then closes the connection.
-Supports ``--preview`` to send a handful of live sample notifications without touching the DB.
+Async orchestrator and CLI entry point for House-Alert.
+
+Modes:
+  - Default        : polls Telegram commands, scrapes all 18 agencies concurrently,
+                     filters against continuous criteria, sends Rich Messages,
+                     persists state/telemetry to PostgreSQL, and alerts on anomalies.
+  - --dry-run      : scrapes and evaluates criteria without touching DB or Telegram.
+  - --preview      : sends up to 3 live sample Rich Messages without touching the DB.
+  - --health-report: sends a Telegram health report of all agencies from DB history.
+  - --agency SLUG  : restrict execution to one or more agency slugs (comma-separated
+                     or repeated).
+  - --list-agencies: list all registered agency slugs and exit.
 """
 
+from __future__ import annotations
+
+import argparse
 import asyncio
-from io import BytesIO
-import re
 import sys
+import time
+import traceback
 
+import httpx
 import psycopg2.extensions
-import requests
 
+from agencies import ALL_SCRAPERS, SCRAPERS_BY_SLUG
+from agencies.base import AgencyScraper
+from utils.commands import is_paused, process_telegram_commands
+from utils.db import (
+    KnownListingsMap,
+    detect_health_anomalies,
+    ensure_schema,
+    get_latest_scraper_health,
+    load_known_listings,
+    record_listing,
+    record_scraper_runs,
+)
 import utils.db_connexion as db_connexion
-from agencies.brews import notify_brews_results
-from agencies.ca import notify_ca_results
-from agencies.cattalanjohnson import notify_cattalanjohnson_results
-from agencies.cdc import PROVIDER as CDC_PROVIDER, URL as CDC_URL, notify_cdc_results
-from agencies.citya import notify_citya_results
-from agencies.concordia import notify_concordia_results
-from agencies.dupleix import notify_dupleix_results
-from agencies.etoile import notify_etoile_results
-from agencies.gestia import notify_gestia_results
-from agencies.gtf import notify_gtf_results
-from agencies.inli import PROVIDER as INLI_PROVIDER, URL as INLI_URL, notify_inli_results
-from agencies.oralia import notify_oralia_results
-from agencies.pgi import notify_pgi_results
-from agencies.pichet import notify_pichet_results
-from agencies.wizi import notify_wizi_results
-from utils.http import fetch
-from utils.notify import send_notification
-from utils.utils import check_price_in_range, log
+from utils.geocode import format_nearest_metro, geocode_address
+from utils.http import create_async_client
+from utils.models import Listing, ScraperRunResult
+from utils.notify import (
+    format_health_report_html,
+    send_health_alert,
+    send_html_message,
+    send_notification,
+)
+from utils.utils import check_price_in_range, log, matches_criteria
+
+_MAX_CONCURRENT_AGENCIES = 6
+_PREVIEW_DEFAULT_SLUGS = ("laforet", "cdc", "inli")
 
 
-async def scrape_all_agencies(conn: psycopg2.extensions.connection) -> None:
-    await notify_gtf_results(conn)
-    await notify_cattalanjohnson_results(conn)
-    await notify_concordia_results(conn)
-    await notify_cdc_results(conn)
-    await notify_inli_results(conn)
-    await notify_ca_results(conn)
-    await notify_brews_results(conn)
-    await notify_dupleix_results(conn)
-    await notify_gestia_results(conn)
-    await notify_pichet_results(conn)
-    await notify_citya_results(conn)
-    await notify_oralia_results(conn)
-    await notify_etoile_results(conn)
-    await notify_pgi_results(conn)
-    await notify_wizi_results(conn)
+def _select_scrapers(agency_args: list[str] | None) -> list[AgencyScraper]:
+    if not agency_args:
+        return list(ALL_SCRAPERS)
+
+    requested: list[str] = []
+    for raw in agency_args:
+        for slug in raw.split(","):
+            cleaned = slug.strip().lower()
+            if cleaned:
+                requested.append(cleaned)
+
+    selected: list[AgencyScraper] = []
+    unknown: list[str] = []
+    for slug in requested:
+        scraper = SCRAPERS_BY_SLUG.get(slug)
+        if scraper is None:
+            unknown.append(slug)
+        elif scraper not in selected:
+            selected.append(scraper)
+
+    if unknown:
+        valid = ", ".join(sorted(SCRAPERS_BY_SLUG))
+        raise SystemExit(f"Unknown agency slug(s): {', '.join(unknown)}. Valid: {valid}")
+
+    return selected
 
 
-async def send_preview_samples() -> None:
-    """Send up to 3 live sample notifications without reading or writing the database.
+def _should_skip_known(
+    listing: Listing,
+    provider_cache: dict[str, tuple[str, float | None, float | None]],
+) -> bool:
+    """Return True if *listing* was already notified, or previously skipped and still out of range."""
+    cached = provider_cache.get(listing.item_id)
+    if cached is None:
+        return False
 
-    Samples sent:
-      1. CDC Habitat listing WITH photos (tests carousel + minimap)
-      2. CDC Habitat listing WITHOUT photos (tests no-photo layout + minimap)
-      3. In'li listing WITH photos (tests In'li carousel extraction + multipart upload)
-    """
-    log("Running in preview mode (no DB reads/writes)", "Preview")
+    status, cached_price, cached_size = cached
+    if status == "notified":
+        return True
 
-    # 1 & 2. CDC Habitat: 1 with photos + 1 without photos
-    cdc_soup = fetch(CDC_URL)
-    sent_cdc_with_img = False
-    sent_cdc_no_img = False
-    for house in cdc_soup.find_all("article", {"class": "residenceCard"}):
-        if sent_cdc_with_img and sent_cdc_no_img:
-            break
-        address_tag = house.find("div", {"class": "location small"})
-        link_tag = house.find("a")
-        price_tag = house.find("div", {"class": "price"})
-        h3_tag = house.find("h3", {"class": "h4"})
-        if not all([address_tag, link_tag, price_tag, h3_tag]) or not link_tag.get("href"):
-            continue
-        address = address_tag.text.strip()
-        if not (re.search(r"\b75\d{3}\b", address) or address.upper() == "PARIS"):
-            continue
-        price = price_tag.text.strip()
-        size_match = re.search(r"(\d+(?:[.,]\d+)?)\s*m²", h3_tag.get_text(strip=True))
-        size = f"{size_match.group(1).replace(',', '.')} m²" if size_match else "0 m²"
-        if not check_price_in_range(price, size):
-            continue
-        images = [img.get("src").strip() for img in house.find_all("img") if img.get("src")]
-        url = link_tag.get("href").strip()
-        if images and not sent_cdc_with_img:
-            log(f"Preview CDC (with {len(images)} photos): {address} - {size} - {price}", "Preview")
-            await send_notification(CDC_PROVIDER, address, size, price, url, images)
-            sent_cdc_with_img = True
-        elif not images and not sent_cdc_no_img:
-            log(f"Preview CDC (no photos): {address} - {size} - {price}", "Preview")
-            await send_notification(CDC_PROVIDER, address, size, price, url, images)
-            sent_cdc_no_img = True
+    # Previously rejected listing: skip re-fetching its detail page as long as
+    # the stored (price, size) still fails current criteria.
+    if status == "skipped" and cached_price and cached_size:
+        if not check_price_in_range(cached_price, cached_size):
+            return True
 
-    # 3. In'li: 1 listing with carousel photos
-    inli_soup = fetch(INLI_URL)
-    featured_parent = inli_soup.find("div", {"class": "featured-items white-background"})
-    if featured_parent:
-        for house in featured_parent.find_all("div", {"class": "featured-item"}):
-            link_tag = house.find("a")
-            if link_tag is None or not link_tag.get("href"):
-                continue
-            url = "https://www.inli.fr" + link_tag.get("href").strip()
-            price_div = house.find("div", {"class": "featured-price"})
-            details_div = house.find("div", {"class": "featured-details"})
-            price_span = price_div.find("span", {"class": "demi-condensed"}) if price_div else None
-            size_span = details_div.find("span") if details_div else None
-            price = price_span.get_text(strip=True) if price_span else "0 €"
-            size_match = re.search(r"(\d+(?:[.,]\d+)?)\s*m²", size_span.get_text(strip=True) if size_span else "0")
-            size = f"{size_match.group(1).replace(',', '.')} m²" if size_match else "0 m²"
-            if not check_price_in_range(price, size):
-                continue
-            house_details = fetch(url)
-            postal_match = re.search(r"\b(75\d{3})\b", url)
-            address = f"Paris ({postal_match.group(1)})" if postal_match else "Paris"
-            img_tags = house_details.find_all("img", class_="advert-carousel-image")
-            images = []
-            for img_tag in img_tags[:10]:
-                src = img_tag.get("src", "").strip()
-                if src:
-                    try:
-                        r = requests.get(src, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-                        if r.ok:
-                            images.append(BytesIO(r.content))
-                    except requests.RequestException:
-                        pass
-            if images:
-                log(f"Preview Inli (with {len(images)} photos): {address} - {size} - {price}", "Preview")
-                await send_notification(INLI_PROVIDER, address, size, price, url, images)
+    return False
+
+
+async def _run_single_agency(
+    scraper: AgencyScraper,
+    client: httpx.AsyncClient,
+    semaphore: asyncio.Semaphore,
+    db_lock: asyncio.Lock,
+    notify_lock: asyncio.Lock,
+    known_listings: KnownListingsMap,
+    conn: psycopg2.extensions.connection | None,
+    *,
+    dry_run: bool = False,
+) -> ScraperRunResult:
+    result = ScraperRunResult(slug=scraper.slug, provider=scraper.provider)
+
+    async with semaphore:
+        started = time.perf_counter()
+        try:
+            log("Start scraping agency...", scraper.provider)
+            listings = await scraper.scrape(client)
+            result.listings_found = len(listings)
+            log(f"{len(listings)} listing(s) found", scraper.provider)
+
+            provider_cache = known_listings.get(scraper.provider, {})
+
+            for listing in listings:
+                if _should_skip_known(listing, provider_cache):
+                    continue
+
+                # Fast pre-filter BEFORE fetching detail pages / photos when card has price & size
+                if listing.has_price_and_size:
+                    ok, _reason = matches_criteria(listing)
+                    if not ok:
+                        if conn is not None and not dry_run:
+                            async with db_lock:
+                                record_listing(
+                                    conn,
+                                    listing.item_id,
+                                    scraper.provider,
+                                    status="skipped",
+                                    price_eur=listing.price_eur,
+                                    size_m2=listing.size_m2,
+                                )
+                        continue
+
+                # Enrich with detail page (missing price/size, full gallery, DPE/rooms/furnished...)
+                enriched = await scraper.enrich(client, listing)
+                if enriched is None:
+                    continue
+
+                matched, _reason = matches_criteria(enriched)
+                if not matched:
+                    if conn is not None and not dry_run:
+                        async with db_lock:
+                            record_listing(
+                                conn,
+                                enriched.item_id,
+                                scraper.provider,
+                                status="skipped",
+                                price_eur=enriched.price_eur,
+                                size_m2=enriched.size_m2,
+                            )
+                    continue
+
+                result.listings_matched += 1
+
+                if dry_run:
+                    coords = enriched.coords or await geocode_address(client, enriched.address)
+                    metro = format_nearest_metro(coords)
+                    metro_str = f" | 🚇 {metro}" if metro else ""
+                    log(
+                        f"[DRY-RUN] Match: {enriched.address} | {enriched.size} | "
+                        f"{enriched.price} | {len(enriched.images)} photo(s){metro_str} => {enriched.url}",
+                        scraper.provider,
+                    )
+                    continue
+
+                log(
+                    f"New listing: {enriched.address} - {enriched.size} - {enriched.price} => {enriched.url}",
+                    scraper.provider,
+                )
+                async with notify_lock:
+                    delivered = await send_notification(client, enriched)
+
+                if delivered:
+                    result.listings_notified += 1
+                    if conn is not None:
+                        async with db_lock:
+                            record_listing(
+                                conn,
+                                enriched.item_id,
+                                scraper.provider,
+                                status="notified",
+                                price_eur=enriched.price_eur,
+                                size_m2=enriched.size_m2,
+                            )
+                else:
+                    log(
+                        f"Delivery failed for {enriched.item_id} — NOT marking notified so it retries next run",
+                        scraper.provider,
+                    )
+
+        except Exception as exc:
+            result.status = "error"
+            result.error_message = f"{type(exc).__name__}: {exc}"
+            log(f"Exception caught: {result.error_message}", scraper.provider)
+            traceback.print_exc()
+
+    result.duration_ms = int((time.perf_counter() - started) * 1000)
+    return result
+
+
+def _print_summary(results: list[ScraperRunResult], total_seconds: float) -> None:
+    log("─" * 76, "Summary")
+    log(
+        f"{'Agency':<28} {'Status':<7} {'Found':>5} {'Match':>5} {'Sent':>5} {'Time':>7}",
+        "Summary",
+    )
+    log("─" * 76, "Summary")
+    for res in results:
+        status_label = "OK" if res.status == "ok" else "ERROR"
+        log(
+            f"{res.provider:<28} {status_label:<7} {res.listings_found:>5} "
+            f"{res.listings_matched:>5} {res.listings_notified:>5} {res.duration_ms / 1000:>6.1f}s",
+            "Summary",
+        )
+    ok_count = sum(1 for r in results if r.status == "ok")
+    total_found = sum(r.listings_found for r in results)
+    total_matched = sum(r.listings_matched for r in results)
+    total_sent = sum(r.listings_notified for r in results)
+    log("─" * 76, "Summary")
+    log(
+        f"Done in {total_seconds:.1f}s — {ok_count}/{len(results)} agencies OK | "
+        f"{total_found} found | {total_matched} matched | {total_sent} sent",
+        "Summary",
+    )
+
+
+async def run_preview(agency_args: list[str] | None) -> None:
+    """Send up to 3 live sample Rich Messages without touching the database."""
+    scrapers = (
+        _select_scrapers(agency_args)
+        if agency_args
+        else [SCRAPERS_BY_SLUG[s] for s in _PREVIEW_DEFAULT_SLUGS if s in SCRAPERS_BY_SLUG]
+    )
+    log(
+        f"Running in preview mode (no DB reads/writes) on: {', '.join(s.slug for s in scrapers)}",
+        "Preview",
+    )
+
+    sent = 0
+    async with create_async_client() as client:
+        for scraper in scrapers:
+            if sent >= 3:
                 break
+            try:
+                listings = await scraper.scrape(client)
+            except Exception as exc:
+                log(f"Preview scrape failed for {scraper.provider}: {exc}", "Preview")
+                continue
+
+            for listing in listings:
+                if listing.has_price_and_size and not matches_criteria(listing)[0]:
+                    continue
+                enriched = await scraper.enrich(client, listing)
+                if enriched is None or not matches_criteria(enriched)[0]:
+                    continue
+                log(
+                    f"Preview ({scraper.provider}, {len(enriched.images)} photos): "
+                    f"{enriched.address} - {enriched.size} - {enriched.price}",
+                    "Preview",
+                )
+                if await send_notification(client, enriched):
+                    sent += 1
+                break
+
+    log(f"Preview finished ({sent} notification(s) sent)", "Preview")
+
+
+async def run_health_report() -> None:
+    """Send an on-demand Telegram health report from PostgreSQL history."""
+    conn = db_connexion.get_connexion()
+    try:
+        ensure_schema(conn)
+        rows = get_latest_scraper_health(conn)
+        paused = is_paused(conn)
+        report_html = format_health_report_html(rows, paused=paused)
+        async with create_async_client() as client:
+            ok = await send_html_message(client, report_html)
+        if not ok:
+            raise SystemExit(1)
+    finally:
+        conn.close()
+
+
+async def run_scrape(agency_args: list[str] | None, *, dry_run: bool = False) -> int:
+    """Execute the full concurrent scraping pipeline. Returns process exit code."""
+    scrapers = _select_scrapers(agency_args)
+    started = time.perf_counter()
+
+    conn: psycopg2.extensions.connection | None = None
+    known_listings: KnownListingsMap = {}
+
+    if not dry_run:
+        conn = db_connexion.get_connexion()
+        ensure_schema(conn)
+
+    try:
+        async with create_async_client() as client:
+            if conn is not None:
+                paused = await process_telegram_commands(client, conn)
+                if paused:
+                    log("Bot is currently paused via /pause — skipping scrape cycle.", "Main")
+                    return 0
+                known_listings = load_known_listings(conn)
+                total_cached = sum(len(v) for v in known_listings.values())
+                log(f"Loaded {total_cached} known listing(s) from database", "DB")
+
+            semaphore = asyncio.Semaphore(_MAX_CONCURRENT_AGENCIES)
+            db_lock = asyncio.Lock()
+            notify_lock = asyncio.Lock()
+
+            results = await asyncio.gather(
+                *(
+                    _run_single_agency(
+                        scraper=scraper,
+                        client=client,
+                        semaphore=semaphore,
+                        db_lock=db_lock,
+                        notify_lock=notify_lock,
+                        known_listings=known_listings,
+                        conn=conn,
+                        dry_run=dry_run,
+                    )
+                    for scraper in scrapers
+                )
+            )
+
+            total_seconds = time.perf_counter() - started
+            _print_summary(results, total_seconds)
+
+            if conn is not None:
+                record_scraper_runs(conn, results)
+                anomalies = detect_health_anomalies(conn, results)
+                if anomalies:
+                    log(f"Detected {len(anomalies)} scraper health anomalie(s) — alerting", "Health")
+                    await send_health_alert(client, anomalies)
+
+            # Fail the run (exit 1) if every single agency errored out
+            if results and all(r.status == "error" for r in results):
+                log("All scrapers failed in this run!", "Main")
+                return 1
+            return 0
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="house-alert",
+        description="Monitor Parisian real estate agencies and send Telegram Rich Message alerts.",
+    )
+    parser.add_argument(
+        "--preview",
+        action="store_true",
+        help="Send up to 3 live sample Telegram notifications without reading/writing the DB.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Scrape and evaluate criteria without touching the DB or sending Telegram alerts.",
+    )
+    parser.add_argument(
+        "--health-report",
+        action="store_true",
+        help="Send a Telegram health status report of all agencies from DB history.",
+    )
+    parser.add_argument(
+        "--agency",
+        action="append",
+        metavar="SLUG",
+        help="Run only specific agency slug(s) (repeatable or comma-separated, e.g. --agency laforet,inli).",
+    )
+    parser.add_argument(
+        "--list-agencies",
+        action="store_true",
+        help="Print all registered agency slugs and exit.",
+    )
+    return parser
 
 
 def main() -> None:
-    if "--preview" in sys.argv:
-        asyncio.run(send_preview_samples())
+    args = _build_parser().parse_args()
+
+    if args.list_agencies:
+        for scraper in ALL_SCRAPERS:
+            print(f"{scraper.slug:<18} {scraper.provider}")
         return
 
-    conn = db_connexion.get_connexion()
-    try:
-        asyncio.run(scrape_all_agencies(conn))
-    finally:
-        conn.close()
+    if args.health_report:
+        asyncio.run(run_health_report())
+        return
+
+    if args.preview:
+        asyncio.run(run_preview(args.agency))
+        return
+
+    exit_code = asyncio.run(run_scrape(args.agency, dry_run=args.dry_run))
+    if exit_code != 0:
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

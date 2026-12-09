@@ -1,96 +1,83 @@
 """
 cdc.py
 
-Scraper for CDC Habitat real estate agency.
+Scraper for CDC Habitat (bailleur institutionnel / loyer maîtrisé).
 """
 
+from __future__ import annotations
+
 import re
-from traceback import print_exc
 
-import psycopg2.extensions
+import httpx
 
-from utils.db import is_notified, mark_notified
-from utils.http import fetch
-from utils.notify import send_notification
-from utils.utils import log, check_price_in_range
+from agencies.base import AgencyScraper
+from utils.http import fetch_soup
+from utils.models import Listing
+from utils.parsing import (
+    apply_extracted_metadata,
+    extract_paris_arrondissement,
+    extract_size_m2,
+    format_price,
+    format_size,
+    parse_price,
+)
 
-PROVIDER = 'CDC Habitat'
+PROVIDER = "CDC Habitat"
 URL = (
-    'https://www.cdc-habitat.fr/Recherche/show/cdTypage=Location&order=nb_loyer_total'
-    '&pagerGo=&newSearch=true&lbLieu=Paris%3B&cdTypeBien%5B%5D=Appartement&cdTypeBien%5B%5D=Maison'
-    '&nbLoyerMin=&nbLoyerMax=&nbSurfaceMin=&nbSurfaceMax=&'
+    "https://www.cdc-habitat.fr/Recherche/show/cdTypage=Location&order=nb_loyer_total"
+    "&pagerGo=&newSearch=true&lbLieu=Paris%3B&cdTypeBien%5B%5D=Appartement&cdTypeBien%5B%5D=Maison"
+    "&nbLoyerMin=&nbLoyerMax=&nbSurfaceMin=&nbSurfaceMax=&"
 )
 
 
-async def notify_cdc_results(conn: psycopg2.extensions.connection) -> None:
-    try:
-        log('Start scraping agency...', PROVIDER)
+class CdcScraper(AgencyScraper):
+    slug = "cdc"
+    provider = PROVIDER
+
+    async def scrape(self, client: httpx.AsyncClient) -> list[Listing]:
+        soup = await fetch_soup(client, URL)
+        listings: list[Listing] = []
 
         # FRAGILE: listing cards are <article class="residenceCard">
-        soup = fetch(URL)
-        all_houses = soup.find_all('article', {'class': 'residenceCard'})
-        log(f'{len(all_houses)} house(s) found', PROVIDER)
-
-        db_cursor = conn.cursor()
-
-        for house in all_houses:
-            # FRAGILE: address in <div class="location small"> (e.g. "PARIS (75015)")
-            # CDC Habitat may expand search bounds to neighbouring suburbs or bordering communes,
-            # so strictly keep Paris listings (75xxx postal codes).
-            address_tag = house.find('div', {'class': 'location small'})
-            if address_tag is None:
-                log('Could not find address — skipping', PROVIDER)
-                continue
-            address = address_tag.text.strip()
-            if not (re.search(r'\b75\d{3}\b', address) or address.upper() == 'PARIS'):
-                continue  # Skip non-Paris listings
-
-            # FRAGILE: link is the first <a> in the card
-            link_tag = house.find('a')
-            if link_tag is None or not link_tag.get('href'):
-                log('Could not find listing link — skipping', PROVIDER)
+        for house in soup.find_all("article", {"class": "residenceCard"}):
+            address_tag = house.find("div", {"class": "location small"})
+            link_tag = house.find("a", href=True)
+            price_tag = house.find("div", {"class": "price"})
+            h3_tag = house.find("h3", {"class": "h4"})
+            if not all([address_tag, link_tag, price_tag, h3_tag]):
                 continue
 
-            url = link_tag.get('href').strip()
-            item_id = url.rsplit('/', 1)[-1]
+            address = address_tag.get_text(" ", strip=True)
+            if not (re.search(r"\b75\d{3}\b", address) or address.upper() == "PARIS"):
+                continue  # Strictly keep Paris intra-muros
 
-            log(f'Check if {item_id} deal already notified', PROVIDER)
-            if is_notified(db_cursor, item_id, PROVIDER):
-                log('Already notified', PROVIDER)
-                continue
+            url = link_tag["href"].strip()
+            item_id = url.rsplit("/", 1)[-1]
 
-            # FRAGILE: price in <div class="price">
-            # FRAGILE: size extracted via regex '(\d+(?:[.,]\d+)?)\s*m²' from <h3 class="h4"> text
-            price_tag = house.find('div', {'class': 'price'})
-            h3_tag = house.find('h3', {'class': 'h4'})
+            raw_price = price_tag.get_text(" ", strip=True)
+            price_eur = parse_price(raw_price)
+            size_m2 = extract_size_m2(h3_tag.get_text(" ", strip=True))
+            images = [
+                img.get("src").strip()
+                for img in house.find_all("img")
+                if img.get("src") and img.get("src").strip()
+            ]
 
-            if not all([price_tag, h3_tag]):
-                log(f'Missing detail fields on {url} — skipping', PROVIDER)
-                continue
+            card_text = house.get_text(" ", strip=True)
+            listing = Listing(
+                item_id=item_id,
+                provider=PROVIDER,
+                url=url,
+                address=address,
+                size=format_size(size_m2),
+                price=format_price(price_eur) if price_eur > 0 else raw_price,
+                price_eur=price_eur,
+                size_m2=size_m2,
+                images=images[:10],
+                arrondissement=extract_paris_arrondissement(f"{address} {url}"),
+                raw_text=card_text,
+            )
+            apply_extracted_metadata(listing, card_text)
+            listings.append(listing)
 
-            price = price_tag.text.strip()
-            raw_h3 = h3_tag.get_text(strip=True)
-            size_match = re.search(r'(\d+(?:[.,]\d+)?)\s*m²', raw_h3)
-            size = f"{size_match.group(1).replace(',', '.')} m²" if size_match else '0 m²'
-            images = [img.get('src').strip() for img in house.find_all('img') if img.get('src')]
-
-            if check_price_in_range(price, size):
-                log(f"New listing: {PROVIDER} - {address} - {size} - {price} => {url}", domain=PROVIDER)
-                await send_notification(
-                    provider=PROVIDER,
-                    address=address,
-                    size=size,
-                    price=price,
-                    url=url,
-                    images=images,
-                )
-                mark_notified(db_cursor, conn, item_id, PROVIDER)
-            else:
-                log(f"Not in price/size range. Size: {size}; Price: {price}")
-
-        log('Closing db cursor...', PROVIDER)
-        db_cursor.close()
-
-    except Exception:
-        log('Exception caught', PROVIDER)
-        print_exc()
+        return listings

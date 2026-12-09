@@ -1,99 +1,109 @@
 """
 gtf.py
 
-Scraper for GTF real estate agency.
+Scraper for GTF (gestionnaire d'immeubles parisiens).
 """
 
+from __future__ import annotations
+
 import re
-from traceback import print_exc
 
-import psycopg2.extensions
+import httpx
 
-from utils.db import is_notified, mark_notified
-from utils.http import fetch
-from utils.notify import send_notification
-from utils.utils import log, check_price_in_range
+from agencies.base import AgencyScraper
+from utils.http import fetch_soup
+from utils.models import Listing
+from utils.parsing import (
+    apply_extracted_metadata,
+    extract_paris_arrondissement,
+    format_price,
+    format_size,
+    parse_price,
+    parse_size,
+)
+from utils.utils import MIN_SIZE, log
 
-PROVIDER = 'GTF'
-URL = 'https://www.gtf.fr/fr/liste-des-biens-loueur'
+PROVIDER = "GTF"
+URL = "https://www.gtf.fr/fr/liste-des-biens-loueur"
 
 
-async def notify_gtf_results(conn: psycopg2.extensions.connection) -> None:
-    try:
-        log('Start scraping agency...', PROVIDER)
+class GtfScraper(AgencyScraper):
+    slug = "gtf"
+    provider = PROVIDER
 
-        # FRAGILE: listing cards are <div class="property property__search-item">
-        soup = fetch(URL)
-        all_houses = soup.find_all('div', {'class': 'property property__search-item'})
-        log(f'{len(all_houses)} house(s) found', PROVIDER)
+    async def scrape(self, client: httpx.AsyncClient) -> list[Listing]:
+        soup = await fetch_soup(client, URL)
+        listings: list[Listing] = []
 
-        db_cursor = conn.cursor()
-
-        for house in all_houses:
-            # FRAGILE: link is in <a class="link__property full-link">
-            link_tag = house.find('a', {'class': 'link__property full-link'})
+        for house in soup.find_all("div", {"class": "property property__search-item"}):
+            link_tag = house.find("a", {"class": "link__property full-link"}, href=True)
             if link_tag is None:
-                log('Could not find listing link — skipping', PROVIDER)
                 continue
 
-            url = link_tag.get('href').strip()
-            item_id = url.rsplit('-', 1)[-1]
-            url = 'https://www.gtf.fr' + url
+            href = link_tag["href"].strip()
+            item_id = href.rsplit("-", 1)[-1]
+            url = href if href.startswith("http") else f"https://www.gtf.fr{href}"
 
-            # FRAGILE: city is extracted from <div class="property__summary"> > first <div>,
-            # split on '-', whitespace stripped, uppercased
-            summary_div = house.find('div', {'class': 'property__summary'})
-            if summary_div is None:
-                log(f'Could not find summary div for {item_id} — skipping', PROVIDER)
-                continue
-            first_div = summary_div.find('div')
+            summary_div = house.find("div", {"class": "property__summary"})
+            first_div = summary_div.find("div") if summary_div else None
             if first_div is None:
-                log(f'Could not find city div for {item_id} — skipping', PROVIDER)
                 continue
-            city = re.sub(r'\s+', '', first_div.text.split('-')[0]).upper()
-            if city != 'PARIS':
-                continue  # Skip non-Paris listings
-
-            log(f'Check if {item_id} deal already notified', PROVIDER)
-            if is_notified(db_cursor, item_id, PROVIDER):
-                log('Already notified', PROVIDER)
+            city = re.sub(r"\s+", "", first_div.get_text().split("-")[0]).upper()
+            if city != "PARIS":
                 continue
 
-            # FRAGILE: size in <div class="property-surface property-data--center">
-            size_div = house.find('div', {'class': 'property-surface property-data--center'})
+            size_div = house.find("div", {"class": "property-surface property-data--center"})
             if size_div is None:
-                log(f'Could not find size for {item_id} — skipping', PROVIDER)
                 continue
-            size = re.findall(r'\d+', size_div.text.strip())[0] + 'm2'
-
-            # FRAGILE: price in <span class="price"> on the detail page
-            house_details = fetch(url)
-            price_tag = house_details.find('span', {'class': 'price'})
-            if price_tag is None:
-                log(f'Could not find price on {url} — skipping', PROVIDER)
+            size_m2 = parse_size(size_div.get_text(strip=True))
+            if size_m2 < MIN_SIZE:
                 continue
 
-            price = price_tag.text.strip()
-            address = 'Paris'
-            images = ['https://www.gtf.fr' + img.get('src').strip() for img in house.find_all('img')]
-
-            if check_price_in_range(price, size):
-                log(f"New listing: {PROVIDER} - {address} - {size} - {price} => {url}", domain=PROVIDER)
-                await send_notification(
-                    provider=PROVIDER,
-                    address=address,
-                    size=size,
-                    price=price,
-                    url=url,
-                    images=images,
+            images = [
+                (
+                    img.get("src").strip()
+                    if img.get("src", "").strip().startswith("http")
+                    else "https://www.gtf.fr" + img.get("src").strip()
                 )
-                mark_notified(db_cursor, conn, item_id, PROVIDER)
-            else:
-                log(f"Not in price/size range. Size: {size}; Price: {price}")
+                for img in house.find_all("img")
+                if img.get("src") and img.get("src").strip()
+            ]
 
-        log('Closing db cursor...', PROVIDER)
-        db_cursor.close()
+            card_text = house.get_text(" ", strip=True)
+            listing = Listing(
+                item_id=item_id,
+                provider=PROVIDER,
+                url=url,
+                address="Paris",
+                size=format_size(size_m2),
+                size_m2=size_m2,
+                images=images[:10],
+                arrondissement=extract_paris_arrondissement(f"{card_text} {url}"),
+                raw_text=card_text,
+            )
+            apply_extracted_metadata(listing, card_text)
+            listings.append(listing)
 
-    except Exception:
-        log('Exception caught', PROVIDER)
-        print_exc()
+        return listings
+
+    async def enrich(self, client: httpx.AsyncClient, listing: Listing) -> Listing | None:
+        try:
+            detail_soup = await fetch_soup(client, listing.url)
+        except Exception as exc:
+            log(f"Could not fetch detail page on {listing.url}: {exc}", PROVIDER)
+            return None
+
+        price_tag = detail_soup.find("span", {"class": "price"})
+        if price_tag is None:
+            return None
+
+        price_eur = parse_price(price_tag.get_text(strip=True))
+        detail_text = detail_soup.get_text(" ", strip=True)
+
+        listing.price_eur = price_eur
+        listing.price = format_price(price_eur)
+        listing.raw_text = f"{listing.raw_text} {detail_text}"
+        if listing.arrondissement is None:
+            listing.arrondissement = extract_paris_arrondissement(detail_text)
+        apply_extracted_metadata(listing, detail_text)
+        return listing

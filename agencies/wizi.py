@@ -4,28 +4,37 @@ wizi.py
 Scraper for Wizi (direct propriétaire sans frais d'agence).
 """
 
+from __future__ import annotations
+
 import json
 import re
-from traceback import print_exc
 
-import psycopg2.extensions
+import httpx
 
-from utils.db import is_notified, mark_notified
-from utils.http import fetch
-from utils.notify import send_notification
-from utils.utils import check_price_in_range, log
+from agencies.base import AgencyScraper
+from utils.http import fetch_soup
+from utils.models import Listing
+from utils.parsing import (
+    apply_extracted_metadata,
+    format_paris_address,
+    format_price,
+    format_size,
+    is_colocation,
+    is_non_residential,
+    parse_price,
+    parse_size,
+)
+from utils.utils import log
 
-PROVIDER = 'Wizi'
-URL = 'https://www.wizi.io/annonces/paris-75'
+PROVIDER = "Wizi"
+URL = "https://www.wizi.io/annonces/paris-75"
 _MAX_PAGES = 5
-
-_EXCLUDED_TITLE_KEYWORDS = ('colocation', 'chambre chez', 'parking', 'garage', 'box', 'local')
 
 
 def _extract_itemlist(soup) -> list[dict]:
     """Parse Schema.org ItemList listings from JSON-LD scripts."""
     items: list[dict] = []
-    for script in soup.find_all('script', type='application/ld+json'):
+    for script in soup.find_all("script", type="application/ld+json"):
         raw = script.string or script.get_text()
         if not raw:
             continue
@@ -33,58 +42,30 @@ def _extract_itemlist(soup) -> list[dict]:
             data = json.loads(raw)
         except json.JSONDecodeError:
             continue
-        nodes = data.get('@graph', [data]) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        nodes = data.get("@graph", [data]) if isinstance(data, dict) else (data if isinstance(data, list) else [])
         for node in nodes:
-            if isinstance(node, dict) and node.get('@type') == 'ItemList':
-                for entry in node.get('itemListElement', []):
-                    item = entry.get('item') if isinstance(entry, dict) else None
+            if isinstance(node, dict) and node.get("@type") == "ItemList":
+                for entry in node.get("itemListElement", []):
+                    item = entry.get("item") if isinstance(entry, dict) else None
                     if isinstance(item, dict):
                         items.append(item)
     return items
 
 
-def _fetch_detail_info(url: str, fallback_image: str | None) -> tuple[str, list[str]]:
-    """Fetch Paris postal code (750xx) and gallery images from a Wizi listing detail page."""
-    address = 'Paris'
-    images: list[str] = []
-    seen: set[str] = set()
-    try:
-        detail_soup = fetch(url)
-        raw_html = str(detail_soup)
-        postal_match = re.search(r'\b(750(?:0[1-9]|1[0-9]|20))\b', detail_soup.get_text(' ', strip=True))
-        if postal_match:
-            postal = postal_match.group(1)
-            arr = int(postal[-2:])
-            address = f'Paris {arr}e ({postal})'
+class WiziScraper(AgencyScraper):
+    slug = "wizi"
+    provider = PROVIDER
 
-        for img_url in re.findall(r'https://app\.wizi\.eu/api/document-public/\d+', raw_html):
-            if img_url not in seen:
-                seen.add(img_url)
-                images.append(img_url)
-                if len(images) >= 10:
-                    break
-    except Exception:
-        log(f'Could not fetch detail page on {url}', PROVIDER)
-
-    if not images and fallback_image:
-        images.append(fallback_image)
-    return address, images[:10]
-
-
-async def notify_wizi_results(conn: psycopg2.extensions.connection) -> None:
-    try:
-        log('Start scraping agency...', PROVIDER)
-
-        db_cursor = conn.cursor()
+    async def scrape(self, client: httpx.AsyncClient) -> list[Listing]:
+        listings: list[Listing] = []
         seen_ids: set[str] = set()
-        total_paris = 0
 
         for page in range(1, _MAX_PAGES + 1):
-            page_url = URL if page == 1 else f'{URL}?page={page}'
+            page_url = URL if page == 1 else f"{URL}?page={page}"
             try:
-                soup = fetch(page_url)
-            except Exception:
-                log(f'Could not fetch page {page} — stopping pagination', PROVIDER)
+                soup = await fetch_soup(client, page_url)
+            except Exception as exc:
+                log(f"Could not fetch page {page}: {exc}", PROVIDER)
                 break
 
             items = _extract_itemlist(soup)
@@ -92,66 +73,79 @@ async def notify_wizi_results(conn: psycopg2.extensions.connection) -> None:
                 break
 
             for item in items:
-                url = (item.get('url') or '').strip()
-                if '/annonces/location/' not in url:
-                    continue  # Strictly rentals only (skips /annonces/vente/)
-
-                name = (item.get('name') or '').strip()
-                if any(kw in name.lower() for kw in _EXCLUDED_TITLE_KEYWORDS):
+                url = (item.get("url") or "").strip()
+                if "/annonces/location/" not in url:
                     continue
 
-                locality = ((item.get('address') or {}).get('addressLocality') or '').strip()
-                # Strictly keep Paris intra-muros (skips Levallois, Neuilly, Antony, Drancy, etc.)
-                if not re.match(r'^paris(?:\s+\d{1,2}[eè]?(?:me)?)?$', locality, re.I):
+                name = (item.get("name") or "").strip()
+                if is_non_residential(name) or is_colocation(name):
                     continue
 
-                id_match = re.search(r'/annonces/location/(\d+)', url)
-                item_id = id_match.group(1) if id_match else url.rstrip('/').rsplit('/', 1)[-1]
+                locality = ((item.get("address") or {}).get("addressLocality") or "").strip()
+                if not re.match(r"^paris(?:\s+\d{1,2}[eè]?(?:me)?)?$", locality, re.I):
+                    continue
+
+                id_match = re.search(r"/annonces/location/(\d+)", url)
+                item_id = id_match.group(1) if id_match else url.rstrip("/").rsplit("/", 1)[-1]
                 if item_id in seen_ids:
                     continue
                 seen_ids.add(item_id)
-                total_paris += 1
 
-                offers = item.get('offers') or {}
-                raw_price = offers.get('price')
-                floor_size = item.get('floorSize') or {}
-                raw_size = floor_size.get('value')
-                if raw_price is None or raw_size is None:
+                offers = item.get("offers") or {}
+                floor_size = item.get("floorSize") or {}
+                price_eur = parse_price(offers.get("price") or 0)
+                size_m2 = parse_size(floor_size.get("value") or 0)
+                if price_eur <= 0 or size_m2 <= 0:
                     continue
 
-                price = f'{raw_price} €'
-                size = f'{raw_size} m²'
+                address, arr = format_paris_address(locality, fallback_url=url)
+                fallback_img = item.get("image") if isinstance(item.get("image"), str) else None
 
-                log(f'Check if {item_id} deal already notified', PROVIDER)
-                if is_notified(db_cursor, item_id, PROVIDER):
-                    log('Already notified', PROVIDER)
-                    continue
+                listing = Listing(
+                    item_id=item_id,
+                    provider=PROVIDER,
+                    url=url,
+                    address=address or "Paris",
+                    size=format_size(size_m2),
+                    price=format_price(price_eur),
+                    price_eur=price_eur,
+                    size_m2=size_m2,
+                    images=[fallback_img] if fallback_img else [],
+                    arrondissement=arr,
+                    raw_text=f"{name} {locality}",
+                )
+                apply_extracted_metadata(listing, name)
+                listings.append(listing)
 
-                if check_price_in_range(price, size):
-                    fallback_img = item.get('image') if isinstance(item.get('image'), str) else None
-                    address, images = _fetch_detail_info(url, fallback_img)
-
-                    log(f"New listing: {PROVIDER} - {address} - {size} - {price} => {url}", domain=PROVIDER)
-                    await send_notification(
-                        provider=PROVIDER,
-                        address=address,
-                        size=size,
-                        price=price,
-                        url=url,
-                        images=images,
-                    )
-                    mark_notified(db_cursor, conn, item_id, PROVIDER)
-                else:
-                    log(f"Not in price/size range. Size: {size}; Price: {price}")
-
-            # Stop if there is no next page link
-            if not soup.find('a', href=re.compile(rf'[?&]page={page + 1}\b')):
+            if not soup.find("a", href=re.compile(rf"[?&]page={page + 1}\b")):
                 break
 
-        log(f'{total_paris} Paris rental(s) scanned', PROVIDER)
-        log('Closing db cursor...', PROVIDER)
-        db_cursor.close()
+        return listings
 
-    except Exception:
-        log('Exception caught', PROVIDER)
-        print_exc()
+    async def enrich(self, client: httpx.AsyncClient, listing: Listing) -> Listing | None:
+        images: list[str] = []
+        seen: set[str] = set()
+        try:
+            detail_soup = await fetch_soup(client, listing.url)
+            raw_html = str(detail_soup)
+            detail_text = detail_soup.get_text(" ", strip=True)
+            listing.raw_text = f"{listing.raw_text} {detail_text}"
+            apply_extracted_metadata(listing, detail_text)
+
+            addr, arr = format_paris_address(detail_text)
+            if addr and arr is not None:
+                listing.address = addr
+                listing.arrondissement = arr
+
+            for img_url in re.findall(r"https://app\.wizi\.eu/api/document-public/\d+", raw_html):
+                if img_url not in seen:
+                    seen.add(img_url)
+                    images.append(img_url)
+                    if len(images) >= 10:
+                        break
+        except Exception as exc:
+            log(f"Could not fetch detail page on {listing.url}: {exc}", PROVIDER)
+
+        if images:
+            listing.images = images[:10]
+        return listing

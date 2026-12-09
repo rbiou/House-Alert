@@ -1,109 +1,125 @@
 """
 cattalanjohnson.py
 
-Scraper for Cattalan Johnson real estate agency.
+Scraper for Cattalan Johnson (agence parisienne — mandats directs).
 """
 
+from __future__ import annotations
+
 import re
-from traceback import print_exc
 
-import psycopg2.extensions
+import httpx
 
-from utils.db import is_notified, mark_notified
-from utils.http import fetch
-from utils.notify import send_notification
-from utils.utils import MAX_PRICE, MIN_SIZE, log, check_price_in_range
+from agencies.base import AgencyScraper
+from utils.http import fetch_soup
+from utils.models import Listing
+from utils.parsing import (
+    apply_extracted_metadata,
+    arrondissement_from_postcode,
+    format_arrondissement,
+    format_price,
+    format_size,
+    parse_price,
+    parse_size,
+)
+from utils.utils import MAX_PRICE, MIN_SIZE, log
 
-PROVIDER = 'Cattalan Johnson'
+PROVIDER = "Cattalan Johnson"
 URL = (
-    'https://www.cattalanjohnson.com/fr/recherche.aspx?meuble=-1&nbChambre='
-    '&cp=75001,75002,75003,75004,75005,75006,'
-    '75007,75008,75009,75010,75011,75012,75013,75014,75015,75016,75017,75018,75019,'
-    f'75020&pxmin=0&pxmax={MAX_PRICE}&surfacemin={MIN_SIZE}&surfacemax=0#container'
+    "https://www.cattalanjohnson.com/fr/recherche.aspx?meuble=-1&nbChambre="
+    "&cp=75001,75002,75003,75004,75005,75006,"
+    "75007,75008,75009,75010,75011,75012,75013,75014,75015,75016,75017,75018,75019,"
+    f"75020&pxmin=0&pxmax={MAX_PRICE}&surfacemin={MIN_SIZE}&surfacemax=0#container"
 )
 
 
-async def notify_cattalanjohnson_results(conn: psycopg2.extensions.connection) -> None:
-    try:
-        log('Start scraping agency...', PROVIDER)
+class CattalanJohnsonScraper(AgencyScraper):
+    slug = "cattalanjohnson"
+    provider = PROVIDER
 
-        # FRAGILE: listing cards are <div class="row liste-biens">
-        soup = fetch(URL)
-        all_houses = soup.find_all('div', {'class': 'row liste-biens'})
-        log(f'{len(all_houses)} house(s) found', PROVIDER)
+    async def scrape(self, client: httpx.AsyncClient) -> list[Listing]:
+        soup = await fetch_soup(client, URL)
+        listings: list[Listing] = []
 
-        db_cursor = conn.cursor()
-
-        for house in all_houses:
-            # FRAGILE: link is inside <div class="crop"> > <a>
-            crop_div = house.find('div', {'class': 'crop'})
-            if crop_div is None:
-                log('Could not find crop div — skipping', PROVIDER)
-                continue
-            link_tag = crop_div.find('a')
+        for house in soup.find_all("div", {"class": "row liste-biens"}):
+            crop_div = house.find("div", {"class": "crop"})
+            link_tag = crop_div.find("a", href=True) if crop_div else None
             if link_tag is None:
-                log('Could not find listing link — skipping', PROVIDER)
                 continue
 
-            url = link_tag.get('href').strip()
-            item_id = url.rsplit('/')[-2]
-            url = 'https://www.cattalanjohnson.com' + url
+            href = link_tag["href"].strip()
+            parts = [p for p in href.split("/") if p]
+            item_id = parts[-2] if len(parts) >= 2 else href.rsplit("/", 1)[-1]
+            url = href if href.startswith("http") else f"https://www.cattalanjohnson.com{href}"
 
-            log(f'Check if {item_id} deal already notified', PROVIDER)
-            if is_notified(db_cursor, item_id, PROVIDER):
-                log('Already notified', PROVIDER)
-                continue
-
-            # Price is on the listing card itself (no detail page needed)
-            # FRAGILE: price in <p class="prix">
-            price_tag = house.find('p', {'class': 'prix'})
+            price_tag = house.find("p", {"class": "prix"})
             if price_tag is None:
-                log(f'Could not find price on {url} — skipping', PROVIDER)
                 continue
-            price = ''.join(re.findall(r'\d+', price_tag.text.strip())) + '€'
-
-            # FRAGILE: surface in <div id="content_divSurface" class="col-md-3">
-            # FRAGILE: postal code extracted from style attribute of <img class="img-responsive">
-            house_details = fetch(url)
-
-            surface_div = house_details.find('div', {'id': 'content_divSurface', 'class': 'col-md-3'})
-            img_tag = house.find('img', {'class': 'img-responsive'})
-
-            if surface_div is None or img_tag is None:
-                log(f'Missing detail fields on {url} — skipping', PROVIDER)
+            price_eur = parse_price(price_tag.get_text(" ", strip=True))
+            if price_eur <= 0 or price_eur > MAX_PRICE:
                 continue
 
-            size = re.findall(r'\d+', surface_div.text.strip())[0] + 'm2'
-            postal_code_match = re.search(r'map_(\d+)\.png', img_tag.get('style', '').strip())
-            if postal_code_match is None:
-                log(f'Could not extract postal code on {url} — skipping', PROVIDER)
-                continue
-            address = 'Paris ' + postal_code_match.group(1)
-
-            # FRAGILE: images in <div class="container-miniature no-print"> > <img>
-            miniature_div = house_details.find('div', {'class': 'container-miniature no-print'})
-            images = [
-                'https://www.cattalanjohnson.com' + img.get('src').strip()
-                for img in (miniature_div.find_all('img') if miniature_div else [])
-            ]
-
-            if check_price_in_range(price, size):
-                log(f"New listing: {PROVIDER} - {address} - {size} - {price} => {url}", domain=PROVIDER)
-                await send_notification(
-                    provider=PROVIDER,
-                    address=address,
-                    size=size,
-                    price=price,
-                    url=url,
-                    images=images,
+            img_tag = house.find("img", {"class": "img-responsive"})
+            postal_match = (
+                re.search(r"map_(\d+)\.png", img_tag.get("style", "").strip())
+                if img_tag
+                else None
+            )
+            if postal_match:
+                postcode = postal_match.group(1)
+                arr = arrondissement_from_postcode(postcode)
+                address = (
+                    f"Paris {format_arrondissement(arr)} ({postcode})"
+                    if arr is not None
+                    else f"Paris {postcode}"
                 )
-                mark_notified(db_cursor, conn, item_id, PROVIDER)
             else:
-                log(f"Not in price/size range. Size: {size}; Price: {price}")
+                arr = None
+                address = "Paris"
 
-        log('Closing db cursor...', PROVIDER)
-        db_cursor.close()
+            card_text = house.get_text(" ", strip=True)
+            listing = Listing(
+                item_id=item_id,
+                provider=PROVIDER,
+                url=url,
+                address=address,
+                price_eur=price_eur,
+                price=format_price(price_eur),
+                arrondissement=arr,
+                raw_text=card_text,
+            )
+            apply_extracted_metadata(listing, card_text)
+            listings.append(listing)
 
-    except Exception:
-        log('Exception caught', PROVIDER)
-        print_exc()
+        return listings
+
+    async def enrich(self, client: httpx.AsyncClient, listing: Listing) -> Listing | None:
+        try:
+            detail_soup = await fetch_soup(client, listing.url)
+        except Exception as exc:
+            log(f"Could not fetch detail page on {listing.url}: {exc}", PROVIDER)
+            return None
+
+        surface_div = detail_soup.find("div", {"id": "content_divSurface", "class": "col-md-3"})
+        if surface_div is None:
+            return None
+
+        size_m2 = parse_size(surface_div.get_text(strip=True))
+        miniature_div = detail_soup.find("div", {"class": "container-miniature no-print"})
+        images = [
+            (
+                img.get("src").strip()
+                if img.get("src", "").strip().startswith("http")
+                else "https://www.cattalanjohnson.com" + img.get("src").strip()
+            )
+            for img in (miniature_div.find_all("img") if miniature_div else [])
+            if img.get("src") and img.get("src").strip()
+        ]
+
+        detail_text = detail_soup.get_text(" ", strip=True)
+        listing.size_m2 = size_m2
+        listing.size = format_size(size_m2)
+        listing.images = images[:10]
+        listing.raw_text = f"{listing.raw_text} {detail_text}"
+        apply_extracted_metadata(listing, detail_text)
+        return listing

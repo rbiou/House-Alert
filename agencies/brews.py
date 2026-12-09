@@ -1,97 +1,109 @@
 """
 brews.py
 
-Scraper for Brews real estate agency.
+Scraper for Brews (agence parisienne indépendante).
 """
 
+from __future__ import annotations
+
 import re
-from traceback import print_exc
 
-import psycopg2.extensions
+import httpx
 
-from utils.db import is_notified, mark_notified
-from utils.http import fetch
-from utils.notify import send_notification
-from utils.utils import log, check_price_in_range
-
-PROVIDER = 'Brews'
-URL = (
-    'https://www.brews.fr/recherche?a=2&b%5B%5D=appt&b%5B%5D=house'
-    '&c=Paris%2C+&radius=0&d=0&x=illimit%C3%A9&do_search=Rechercher'
+from agencies.base import AgencyScraper
+from utils.http import fetch_soup
+from utils.models import Listing
+from utils.parsing import (
+    apply_extracted_metadata,
+    extract_paris_arrondissement,
+    format_price,
+    format_size,
+    parse_price,
+    parse_size,
 )
-PREFIX_URL = 'https://www.brews.fr'
+from utils.utils import log
+
+PROVIDER = "Brews"
+URL = (
+    "https://www.brews.fr/recherche?a=2&b%5B%5D=appt&b%5B%5D=house"
+    "&c=Paris%2C+&radius=0&d=0&x=illimit%C3%A9&do_search=Rechercher"
+)
+PREFIX_URL = "https://www.brews.fr"
 
 
-async def notify_brews_results(conn: psycopg2.extensions.connection) -> None:
-    try:
-        log('Start scraping agency...', PROVIDER)
+class BrewsScraper(AgencyScraper):
+    slug = "brews"
+    provider = PROVIDER
 
-        # FRAGILE: relies on class 'res_div1' for listing cards
-        soup = fetch(URL)
-        all_houses = soup.find_all('div', {'class': 'res_div1'})
+    async def scrape(self, client: httpx.AsyncClient) -> list[Listing]:
+        soup = await fetch_soup(client, URL)
+        listings: list[Listing] = []
 
-        # FRAGILE: filters out sold listings via bandeau with data-rel='loue'
-        all_houses = [
-            h for h in all_houses
-            if not h.find('div', attrs={'class': 'bandeau_small bandeau_text', 'data-rel': 'loue'})
-        ]
-        log(f'{len(all_houses)} house(s) found', PROVIDER)
+        for house in soup.find_all("div", {"class": "res_div1"}):
+            # Skip already rented listings
+            if house.find("div", attrs={"class": "bandeau_small bandeau_text", "data-rel": "loue"}):
+                continue
 
-        db_cursor = conn.cursor()
-
-        for house in all_houses:
-            # FRAGILE: link is in <a class="prod_details btn small">
-            link_tag = house.find('a', {'class': 'prod_details btn small'})
+            link_tag = house.find("a", {"class": "prod_details btn small"}, href=True)
             if link_tag is None:
-                log('Could not find listing link — skipping', PROVIDER)
                 continue
 
-            url = link_tag.get('href').strip()
-            item_id = url.rsplit('/')[-1].rsplit('_')[-1].rsplit('.')[0]
-            url = PREFIX_URL + url
+            href = link_tag["href"].strip()
+            item_id = href.rsplit("/")[-1].rsplit("_")[-1].rsplit(".")[0]
+            url = href if href.startswith("http") else f"{PREFIX_URL}{href}"
 
-            log(f'Check if {item_id} deal already notified', PROVIDER)
-            if is_notified(db_cursor, item_id, PROVIDER):
-                log('Already notified', PROVIDER)
-                continue
+            card_text = house.get_text(" ", strip=True)
+            listing = Listing(
+                item_id=item_id,
+                provider=PROVIDER,
+                url=url,
+                raw_text=card_text,
+            )
+            apply_extracted_metadata(listing, card_text)
+            listings.append(listing)
 
-            # FRAGILE: detail page uses itemprop='price', <td text='Surface'>, <td text='Ville'>
-            house_details = fetch(url)
+        return listings
 
-            price_tag = house_details.find('td', {'itemprop': 'price'})
-            surface_tag = house_details.find('td', text='Surface')
-            ville_tag = house_details.find('td', text='Ville')
-            slideshow = house_details.find(class_='prod_slideshow_container')
+    async def enrich(self, client: httpx.AsyncClient, listing: Listing) -> Listing | None:
+        try:
+            detail_soup = await fetch_soup(client, listing.url)
+        except Exception as exc:
+            log(f"Could not fetch detail page on {listing.url}: {exc}", PROVIDER)
+            return None
 
-            if not all([price_tag, surface_tag, ville_tag, slideshow]):
-                log(f'Missing detail fields on {url} — skipping', PROVIDER)
-                continue
+        price_tag = detail_soup.find("td", {"itemprop": "price"})
+        surface_tag = detail_soup.find("td", string="Surface")
+        ville_tag = detail_soup.find("td", string="Ville")
+        slideshow = detail_soup.find(class_="prod_slideshow_container")
 
-            price = price_tag['content'].strip() + '€'
-            size = re.findall(r'\d+', surface_tag.find_next_sibling('td').text.strip())[0] + 'm2'
-            address = ville_tag.find_next_sibling('td').text.strip()
+        if not all([price_tag, surface_tag, ville_tag]):
+            return None
 
-            # FRAGILE: image URLs use '_s.<ext>' (small); replaced with '_l.<ext>' (large)
-            images_div = slideshow.find_all('img')
-            images = [re.sub(r"_s\.([^.]+)$", r"_l.\1", img.get('src').strip()) for img in images_div]
+        surface_td = surface_tag.find_next_sibling("td")
+        ville_td = ville_tag.find_next_sibling("td")
+        if surface_td is None or ville_td is None:
+            return None
 
-            if check_price_in_range(price, size):
-                log(f"New listing: {PROVIDER} - {address} - {size} - {price} => {url}", domain=PROVIDER)
-                await send_notification(
-                    provider=PROVIDER,
-                    address=address,
-                    size=size,
-                    price=price,
-                    url=url,
-                    images=images,
-                )
-                mark_notified(db_cursor, conn, item_id, PROVIDER)
-            else:
-                log(f"Not in price/size range. Size: {size}; Price: {price}")
+        raw_price = (price_tag.get("content") or price_tag.get_text(strip=True)).strip()
+        price_eur = parse_price(raw_price)
+        size_m2 = parse_size(surface_td.get_text(strip=True))
+        address = ville_td.get_text(" ", strip=True)
 
-        log('Closing db cursor...', PROVIDER)
-        db_cursor.close()
+        images: list[str] = []
+        if slideshow:
+            for img in slideshow.find_all("img"):
+                src = (img.get("src") or "").strip()
+                if src:
+                    images.append(re.sub(r"_s\.([^.]+)$", r"_l.\1", src))
 
-    except Exception:
-        log('Exception caught', PROVIDER)
-        print_exc()
+        detail_text = detail_soup.get_text(" ", strip=True)
+        listing.address = address or "Paris"
+        listing.arrondissement = extract_paris_arrondissement(f"{address} {listing.url}")
+        listing.price_eur = price_eur
+        listing.price = format_price(price_eur)
+        listing.size_m2 = size_m2
+        listing.size = format_size(size_m2)
+        listing.images = images[:10]
+        listing.raw_text = f"{listing.raw_text} {detail_text}"
+        apply_extracted_metadata(listing, detail_text)
+        return listing

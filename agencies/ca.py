@@ -1,98 +1,108 @@
 """
 ca.py
 
-Scraper for Crédit Agricole Immobilier real estate agency.
+Scraper for Crédit Agricole Immobilier (gestion locative / résidences récentes & Pinel).
 """
 
-import re
-from traceback import print_exc
+from __future__ import annotations
 
-import psycopg2.extensions
+import httpx
 
-from utils.db import is_notified, mark_notified
-from utils.http import fetch
-from utils.notify import send_notification
-from utils.utils import MAX_PRICE, MIN_SIZE, log, check_price_in_range
+from agencies.base import AgencyScraper
+from utils.http import fetch_soup
+from utils.models import Listing
+from utils.parsing import (
+    apply_extracted_metadata,
+    extract_paris_arrondissement,
+    format_price,
+    format_size,
+    parse_price,
+    parse_size,
+)
+from utils.utils import MAX_PRICE, MIN_SIZE, log
 
-PROVIDER = 'Crédit Agricole Immobilier'
+PROVIDER = "Crédit Agricole Immobilier"
 URL = (
-    f'https://www.ca-immobilier.fr/louer/recherche?minarea={MIN_SIZE}&maxprice={MAX_PRICE}&sortby='
-    '&codes=75000%3Aparis%3A75056&sections=location&types=appartment'
-    '&zones=&distance=0&displayMode=mosaic'
+    f"https://www.ca-immobilier.fr/louer/recherche?minarea={MIN_SIZE}&maxprice={MAX_PRICE}&sortby="
+    "&codes=75000%3Aparis%3A75056&sections=location&types=appartment"
+    "&zones=&distance=0&displayMode=mosaic"
 )
 
 
-async def notify_ca_results(conn: psycopg2.extensions.connection) -> None:
-    try:
-        log('Start scraping agency...', PROVIDER)
+class CaScraper(AgencyScraper):
+    slug = "ca"
+    provider = PROVIDER
 
-        # FRAGILE: listing cards are <article class="sub_card-entities">
-        soup = fetch(URL)
-        all_houses = soup.find_all('article', {'class': 'sub_card-entities'})
-        # Keep only cards that have the info block (filters out skeleton/placeholder cards)
-        all_houses = [d for d in all_houses if d.find('div', {'class': 'sub_card-entities--infos'})]
-        log(f'{len(all_houses)} house(s) found', PROVIDER)
+    async def scrape(self, client: httpx.AsyncClient) -> list[Listing]:
+        soup = await fetch_soup(client, URL)
+        listings: list[Listing] = []
 
-        db_cursor = conn.cursor()
+        for house in soup.find_all("article", {"class": "sub_card-entities"}):
+            if not house.find("div", {"class": "sub_card-entities--infos"}):
+                continue
 
-        for house in all_houses:
-            # FRAGILE: href is on <a data-tc-category="Bouton biens">
-            link_tag = house.find('a', {'data-tc-category': 'Bouton biens'})
+            link_tag = house.find("a", {"data-tc-category": "Bouton biens"}, href=True)
             if link_tag is None:
-                log('Could not find listing link — skipping', PROVIDER)
                 continue
 
-            url = link_tag.get('href').strip()
-            item_id = url.rsplit('/', 1)[-1]
-            url = 'https://www.ca-immobilier.fr' + url
+            href = link_tag["href"].strip()
+            item_id = href.rsplit("/", 1)[-1]
+            url = href if href.startswith("http") else f"https://www.ca-immobilier.fr{href}"
 
-            log(f'Check if {item_id} deal already notified', PROVIDER)
-            if is_notified(db_cursor, item_id, PROVIDER):
-                log('Already notified', PROVIDER)
-                continue
+            card_text = house.get_text(" ", strip=True)
+            listing = Listing(
+                item_id=item_id,
+                provider=PROVIDER,
+                url=url,
+                raw_text=card_text,
+            )
+            apply_extracted_metadata(listing, card_text)
+            listings.append(listing)
 
-            # FRAGILE: price in <strong class="mention-charge-comprise">, surface in <h4 class="picto_surface">
-            # FRAGILE: address split across <h3 class="prog_title"> and <h3 class="prog_city">
-            house_details = fetch(url)
+        return listings
 
-            price_tag = house_details.find('strong', {'class': 'mention-charge-comprise'})
-            size_tag = house_details.find('h4', {'class': 'picto_surface'})
-            title_tag = house_details.find('h3', {'class': 'prog_title'})
-            city_tag = house_details.find('h3', {'class': 'prog_city'})
+    async def enrich(self, client: httpx.AsyncClient, listing: Listing) -> Listing | None:
+        try:
+            detail_soup = await fetch_soup(client, listing.url)
+        except Exception as exc:
+            log(f"Could not fetch detail page on {listing.url}: {exc}", PROVIDER)
+            return None
 
-            if not all([price_tag, size_tag, title_tag, city_tag]):
-                log(f'Missing detail fields on {url} — skipping', PROVIDER)
-                continue
+        price_tag = detail_soup.find("strong", {"class": "mention-charge-comprise"})
+        size_tag = detail_soup.find("h4", {"class": "picto_surface"})
+        title_tag = detail_soup.find("h3", {"class": "prog_title"})
+        city_tag = detail_soup.find("h3", {"class": "prog_city"})
 
-            price = int(re.sub(r'\D', '', price_tag.get_text(strip=True) or '0'))
-            price = f"{price}€"
-            size = re.findall(r'\d+', size_tag.find('span').text.strip())[0] + 'm2'
-            address = title_tag.text.strip() + ', ' + city_tag.text.strip()
+        if not all([price_tag, size_tag, title_tag, city_tag]):
+            return None
 
-            # FRAGILE: images in <div class="block_apercu-bien__bg block_apercu-bien__bg--partial">
-            images_div = house_details.find('div', {'class': 'block_apercu-bien__bg block_apercu-bien__bg--partial'})
-            images = [
-                'https://www.ca-immobilier.fr' + img.get('src').strip()
-                for img in (images_div.find_all('img') if images_div else [])
-            ]
+        price_eur = parse_price(price_tag.get_text(strip=True))
+        size_span = size_tag.find("span")
+        size_m2 = parse_size((size_span or size_tag).get_text(strip=True))
+        address = f"{title_tag.get_text(strip=True)}, {city_tag.get_text(strip=True)}"
 
-            if check_price_in_range(price, size):
-                log(f"New listing: {PROVIDER} - {address} - {size} - {price} => {url}", domain=PROVIDER)
-                await send_notification(
-                    provider=PROVIDER,
-                    address=address,
-                    size=size,
-                    price=price,
-                    url=url,
-                    images=images,
-                )
-                mark_notified(db_cursor, conn, item_id, PROVIDER)
-            else:
-                log(f"Not in price/size range. Size: {size}; Price: {price}")
+        images_div = detail_soup.find(
+            "div", {"class": "block_apercu-bien__bg block_apercu-bien__bg--partial"}
+        )
+        images = [
+            (
+                img.get("src").strip()
+                if img.get("src", "").strip().startswith("http")
+                else "https://www.ca-immobilier.fr" + img.get("src").strip()
+            )
+            for img in (images_div.find_all("img") if images_div else [])
+            if img.get("src") and img.get("src").strip()
+        ]
 
-        log('Closing db cursor...', PROVIDER)
-        db_cursor.close()
-
-    except Exception:
-        log('Exception caught', PROVIDER)
-        print_exc()
+        detail_text = detail_soup.get_text(" ", strip=True)
+        listing.address = address
+        listing.arrondissement = extract_paris_arrondissement(f"{address} {listing.url}")
+        listing.price_eur = price_eur
+        listing.price = format_price(price_eur)
+        listing.size_m2 = size_m2
+        listing.size = format_size(size_m2)
+        listing.images = images[:10]
+        listing.charges_included = True
+        listing.raw_text = f"{listing.raw_text} {detail_text}"
+        apply_extracted_metadata(listing, detail_text)
+        return listing

@@ -1,104 +1,105 @@
 """
 dupleix.py
 
-Scraper for Agence Dupleix real estate agency.
+Scraper for Agence Dupleix (cabinet indépendant Paris 15e).
 """
 
-import re
-from traceback import print_exc
+from __future__ import annotations
 
-import psycopg2.extensions
+import httpx
 
-from utils.db import is_notified, mark_notified
-from utils.http import fetch
-from utils.notify import send_notification
-from utils.utils import MAX_PRICE, MIN_SIZE, log, check_price_in_range
-
-PROVIDER = 'Agence Dupleix'
-URL = (
-    'https://www.dupleix.com/index.php?action=searchresults&sortby=prix&sorttype=ASC&ref='
-    f'&type=Location&bien=Appartements&Villes=PARIS&prix-min=&prix-max={MAX_PRICE}&Nbre_pieces-min='
-    f'&Nbre_pieces-max=&Nbre_ch-min=&Nbre_ch-max=&Surface_h-min={MIN_SIZE}&Surface_h-max='
-    '&surface_t-min=&surface_t-max='
+from agencies.base import AgencyScraper
+from utils.http import fetch_soup
+from utils.models import Listing
+from utils.parsing import (
+    apply_extracted_metadata,
+    extract_paris_arrondissement,
+    format_price,
+    format_size,
+    parse_price,
+    parse_size,
 )
-PREFIX_URL = 'https://www.dupleix.com/'
+from utils.utils import MAX_PRICE, MIN_SIZE, log
+
+PROVIDER = "Agence Dupleix"
+URL = (
+    "https://www.dupleix.com/index.php?action=searchresults&sortby=prix&sorttype=ASC&ref="
+    f"&type=Location&bien=Appartements&Villes=PARIS&prix-min=&prix-max={MAX_PRICE}&Nbre_pieces-min="
+    f"&Nbre_pieces-max=&Nbre_ch-min=&Nbre_ch-max=&Surface_h-min={MIN_SIZE}&Surface_h-max="
+    "&surface_t-min=&surface_t-max="
+)
+PREFIX_URL = "https://www.dupleix.com/"
 
 
-async def notify_dupleix_results(conn: psycopg2.extensions.connection) -> None:
-    try:
-        log('Start scraping agency...', PROVIDER)
+class DupleixScraper(AgencyScraper):
+    slug = "dupleix"
+    provider = PROVIDER
 
-        # FRAGILE: this site uses latin-1 encoding — do NOT change to utf-8
-        # FRAGILE: listing cards are <div class="single-featured-property mb-50">
-        soup = fetch(URL, encoding='latin-1')
-        all_houses = soup.find_all('div', {'class': 'single-featured-property mb-50'})
-        log(f'{len(all_houses)} house(s) found', PROVIDER)
+    async def scrape(self, client: httpx.AsyncClient) -> list[Listing]:
+        # FRAGILE: this site uses latin-1 encoding
+        soup = await fetch_soup(client, URL, encoding="latin-1")
+        listings: list[Listing] = []
 
-        db_cursor = conn.cursor()
-
-        for house in all_houses:
-            # FRAGILE: link is in <a class="btn south-btn">
-            link_tag = house.find('a', {'class': 'btn south-btn'})
+        for house in soup.find_all("div", {"class": "single-featured-property mb-50"}):
+            link_tag = house.find("a", {"class": "btn south-btn"}, href=True)
             if link_tag is None:
-                log('Could not find listing link — skipping', PROVIDER)
                 continue
 
-            url = link_tag.get('href').strip()
-            item_id = url.rsplit('/')[-1].rsplit('_')[-1].rsplit('.')[0]
-            url = PREFIX_URL + url
+            href = link_tag["href"].strip()
+            item_id = href.rsplit("/")[-1].rsplit("_")[-1].rsplit(".")[0]
+            url = href if href.startswith("http") else f"{PREFIX_URL}{href}"
 
-            # FRAGILE: size is on the listing card in <div class="space"> > <span>
-            space_div = house.find('div', class_='space')
-            if space_div is None:
-                log(f'Could not find size for {item_id} — skipping', PROVIDER)
-                continue
-            size_span = space_div.find('span')
+            space_div = house.find("div", class_="space")
+            size_span = space_div.find("span") if space_div else None
             if size_span is None:
-                log(f'Could not find size span for {item_id} — skipping', PROVIDER)
                 continue
-            size = re.findall(r'\d+', size_span.text.strip())[0] + 'm2'
-
-            log(f'Check if {item_id} deal already notified', PROVIDER)
-            if is_notified(db_cursor, item_id, PROVIDER):
-                log('Already notified', PROVIDER)
+            size_m2 = parse_size(size_span.get_text(strip=True))
+            if size_m2 < MIN_SIZE:
                 continue
 
-            # FRAGILE: detail page also uses latin-1
-            # FRAGILE: price in <div class="list-price">; address from <h1> text after last '-'
-            # FRAGILE: images from <a data-fancybox="gallery"> href attributes
-            house_details = fetch(url, encoding='latin-1')
+            card_text = house.get_text(" ", strip=True)
+            listing = Listing(
+                item_id=item_id,
+                provider=PROVIDER,
+                url=url,
+                size=format_size(size_m2),
+                size_m2=size_m2,
+                raw_text=card_text,
+            )
+            apply_extracted_metadata(listing, card_text)
+            listings.append(listing)
 
-            price_div = house_details.find('div', {'class': 'list-price'})
-            h1_tag = house_details.find('h1')
+        return listings
 
-            if not all([price_div, h1_tag]):
-                log(f'Missing detail fields on {url} — skipping', PROVIDER)
-                continue
+    async def enrich(self, client: httpx.AsyncClient, listing: Listing) -> Listing | None:
+        try:
+            detail_soup = await fetch_soup(client, listing.url, encoding="latin-1")
+        except Exception as exc:
+            log(f"Could not fetch detail page on {listing.url}: {exc}", PROVIDER)
+            return None
 
-            price = re.findall(r'\d+', price_div.text.strip())[0] + '€'
-            address = h1_tag.text.split('-')[-1].strip() + ' Paris'
-            images = [
-                PREFIX_URL + a.get('href').strip()
-                for a in house_details.find_all('a', {'data-fancybox': 'gallery'})
-            ]
+        price_div = detail_soup.find("div", {"class": "list-price"})
+        h1_tag = detail_soup.find("h1")
+        if not all([price_div, h1_tag]):
+            return None
 
-            if check_price_in_range(price, size):
-                log(f"New listing: {PROVIDER} - {address} - {size} - {price} => {url}", domain=PROVIDER)
-                await send_notification(
-                    provider=PROVIDER,
-                    address=address,
-                    size=size,
-                    price=price,
-                    url=url,
-                    images=images,
-                )
-                mark_notified(db_cursor, conn, item_id, PROVIDER)
-            else:
-                log(f"Not in price/size range. Size: {size}; Price: {price}")
+        price_eur = parse_price(price_div.get_text(strip=True))
+        address = h1_tag.get_text(" ", strip=True).split("-")[-1].strip() + " Paris"
+        images = [
+            (
+                a["href"].strip()
+                if a["href"].strip().startswith("http")
+                else f"{PREFIX_URL}{a['href'].strip()}"
+            )
+            for a in detail_soup.find_all("a", {"data-fancybox": "gallery"}, href=True)
+        ]
 
-        log('Closing db cursor...', PROVIDER)
-        db_cursor.close()
-
-    except Exception:
-        log('Exception caught', PROVIDER)
-        print_exc()
+        detail_text = detail_soup.get_text(" ", strip=True)
+        listing.address = address
+        listing.arrondissement = extract_paris_arrondissement(f"{address} {listing.url}")
+        listing.price_eur = price_eur
+        listing.price = format_price(price_eur)
+        listing.images = images[:10]
+        listing.raw_text = f"{listing.raw_text} {detail_text}"
+        apply_extracted_metadata(listing, detail_text)
+        return listing

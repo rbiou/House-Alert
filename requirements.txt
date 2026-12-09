@@ -1,5 +1,5 @@
-requests==2.34.2
-beautifulsoup4==4.9.3
+httpx==0.29.0
+beautifulsoup4==4.15.0
 lxml==6.2.1
 psycopg2-binary==2.9.13
 python-dotenv==1.2.4

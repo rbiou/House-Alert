@@ -1,100 +1,104 @@
 """
 concordia.py
 
-Scraper for Agence Concordia real estate agency.
+Scraper for Agence Concordia (administrateur de biens parisien).
 """
 
+from __future__ import annotations
+
 import re
-from traceback import print_exc
 
-import psycopg2.extensions
+import httpx
 
-from utils.db import is_notified, mark_notified
-from utils.http import fetch
-from utils.notify import send_notification
-from utils.utils import log, check_price_in_range
+from agencies.base import AgencyScraper
+from utils.http import fetch_soup
+from utils.models import Listing
+from utils.parsing import (
+    apply_extracted_metadata,
+    extract_paris_arrondissement,
+    format_price,
+    format_size,
+    parse_price,
+    parse_size,
+)
+from utils.utils import log
 
-PROVIDER = 'CONCORDIA'
-URL = 'https://agenceconcordia.com/nos-appartements-a-la-location/'
+PROVIDER = "CONCORDIA"
+URL = "https://agenceconcordia.com/nos-appartements-a-la-location/"
 
 
-async def notify_concordia_results(conn: psycopg2.extensions.connection) -> None:
-    try:
-        log('Start scraping agency...', PROVIDER)
+class ConcordiaScraper(AgencyScraper):
+    slug = "concordia"
+    provider = PROVIDER
 
-        # FRAGILE: listing cards are <div class="col-md-6 listing_wrapper">
-        soup = fetch(URL)
-        all_houses = soup.find_all('div', {'class': 'col-md-6 listing_wrapper'})
-        log(f'{len(all_houses)} house(s) found', PROVIDER)
+    async def scrape(self, client: httpx.AsyncClient) -> list[Listing]:
+        soup = await fetch_soup(client, URL)
+        listings: list[Listing] = []
 
-        db_cursor = conn.cursor()
-
-        for house in all_houses:
-            # FRAGILE: city is the last <a> in <div class="property_location_image">
-            location_div = house.find('div', {'class': 'property_location_image'})
+        for house in soup.find_all("div", {"class": "col-md-6 listing_wrapper"}):
+            location_div = house.find("div", {"class": "property_location_image"})
             if location_div is None:
-                log('Could not find location div — skipping', PROVIDER)
                 continue
-            city_links = location_div.find_all('a')
-            if not city_links or city_links[-1].text != 'Paris':
-                continue  # Skip non-Paris listings
+            city_links = location_div.find_all("a")
+            if not city_links or city_links[-1].get_text(strip=True) != "Paris":
+                continue
 
-            # FRAGILE: item ID and detail URL are in data attributes
-            item_id = house.get('data-listid', '').strip()
-            url = house.get('data-modal-link', '').strip()
+            item_id = (house.get("data-listid") or "").strip()
+            url = (house.get("data-modal-link") or "").strip()
             if not item_id or not url:
-                log('Missing data-listid or data-modal-link — skipping', PROVIDER)
                 continue
 
-            log(f'Check if {item_id} deal already notified', PROVIDER)
-            if is_notified(db_cursor, item_id, PROVIDER):
-                log('Already notified', PROVIDER)
-                continue
-
-            # FRAGILE: price in <div class="listing_unit_price_wrapper"> (dot stripped: thousands separator)
-            # FRAGILE: size in <span class="infosize"> > <span>
-            # FRAGILE: address in <h4>
-            price_tag = house.find('div', {'class': 'listing_unit_price_wrapper'})
-            size_tag = house.find('span', {'class': 'infosize'})
-            address_tag = house.find('h4')
-
+            price_tag = house.find("div", {"class": "listing_unit_price_wrapper"})
+            size_tag = house.find("span", {"class": "infosize"})
+            address_tag = house.find("h4")
             if not all([price_tag, size_tag, address_tag]):
-                log(f'Missing detail fields for {item_id} — skipping', PROVIDER)
                 continue
 
-            price = price_tag.text.strip().replace('.', '')
-            size = size_tag.find('span').text.strip()
-            address = address_tag.text.strip()
+            # Concordia uses '.' as a thousands separator in prices
+            raw_price = price_tag.get_text(" ", strip=True).replace(".", "")
+            price_eur = parse_price(raw_price)
+            size_span = size_tag.find("span")
+            size_m2 = parse_size((size_span or size_tag).get_text(strip=True))
+            address = address_tag.get_text(" ", strip=True)
 
-            # FRAGILE: images extracted from CSS background-image style of <div class="image_gallery">
-            # inside <div class="gallery_wrapper">; thumbnail suffix '\-\d+x\d+' is stripped
-            house_details = fetch(url)
-            gallery = house_details.find('div', {'class': 'gallery_wrapper'})
-            images = []
-            if gallery:
-                for div in gallery.find_all('div', class_='image_gallery'):
-                    style = div.get('style', '')
-                    if '(' in style and ')' in style:
-                        img_url = style.split('(')[1].split(')')[0]
-                        images.append(re.sub(r'-\d+x\d+\.', '.', img_url))
+            card_text = house.get_text(" ", strip=True)
+            listing = Listing(
+                item_id=item_id,
+                provider=PROVIDER,
+                url=url,
+                address=address,
+                size=format_size(size_m2),
+                price=format_price(price_eur) if price_eur > 0 else raw_price,
+                price_eur=price_eur,
+                size_m2=size_m2,
+                arrondissement=extract_paris_arrondissement(f"{address} {url}"),
+                raw_text=card_text,
+            )
+            apply_extracted_metadata(listing, card_text)
+            listings.append(listing)
 
-            if check_price_in_range(price, size):
-                log(f"New listing: {PROVIDER} - {address} - {size} - {price} => {url}", domain=PROVIDER)
-                await send_notification(
-                    provider=PROVIDER,
-                    address=address,
-                    size=size,
-                    price=price,
-                    url=url,
-                    images=images,
-                )
-                mark_notified(db_cursor, conn, item_id, PROVIDER)
-            else:
-                log(f"Not in price/size range. Size: {size}; Price: {price}")
+        return listings
 
-        log('Closing db cursor...', PROVIDER)
-        db_cursor.close()
+    async def enrich(self, client: httpx.AsyncClient, listing: Listing) -> Listing | None:
+        # Only fetched for NEW listings that already passed price/size filtering!
+        try:
+            detail_soup = await fetch_soup(client, listing.url)
+        except Exception as exc:
+            log(f"Could not fetch detail gallery on {listing.url}: {exc}", PROVIDER)
+            return listing
 
-    except Exception:
-        log('Exception caught', PROVIDER)
-        print_exc()
+        detail_text = detail_soup.get_text(" ", strip=True)
+        listing.raw_text = f"{listing.raw_text} {detail_text}"
+        apply_extracted_metadata(listing, detail_text)
+
+        gallery = detail_soup.find("div", {"class": "gallery_wrapper"})
+        images: list[str] = []
+        if gallery:
+            for div in gallery.find_all("div", class_="image_gallery"):
+                style = div.get("style", "")
+                if "(" in style and ")" in style:
+                    img_url = style.split("(")[1].split(")")[0].strip("'\" ")
+                    images.append(re.sub(r"-\d+x\d+\.", ".", img_url))
+
+        listing.images = images[:10]
+        return listing
