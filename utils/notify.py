@@ -30,7 +30,7 @@ if not TELEGRAM_KEY or not CHAT_ID:
 
 _API_BASE = f"https://api.telegram.org/bot{TELEGRAM_KEY}"
 _MAX_RETRIES = 3
-_MAX_PHOTOS = 2
+_MAX_PHOTOS = 10
 _REQUEST_TIMEOUT = 30
 _MAP_WIDTH = 600
 _MAP_HEIGHT = 180
@@ -79,7 +79,7 @@ def build_rich_message(
 
     Layout (top to bottom):
       1. Large H1 heading: ``🆕 <provider>``
-      2. Single photo or compact 2-photo side-by-side ``collage``
+      2. Single photo or ``collage`` (up to 10 photos)
       3. Clean 3-line summary (location, surface, price + €/m²)
       4. Compact embedded minimap when coordinates are available
       5. Full-width centered primary button (``Voir l'annonce``) via ``reply_markup``

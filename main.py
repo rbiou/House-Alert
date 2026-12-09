@@ -103,7 +103,7 @@ async def send_preview_samples() -> None:
             address = f"Paris ({postal_match.group(1)})" if postal_match else "Paris"
             img_tags = house_details.find_all("img", class_="advert-carousel-image")
             images = []
-            for img_tag in img_tags[:2]:
+            for img_tag in img_tags[:10]:
                 src = img_tag.get("src", "").strip()
                 if src:
                     try:
