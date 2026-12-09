@@ -72,7 +72,7 @@ All search criteria live directly at the top of [`utils/utils.py`](utils/utils.p
 # Continuous rent-per-m² rule
 MIN_SIZE: int = 25              # Minimum surface in m²
 MAX_SIZE: int | None = None     # Optional upper surface limit in m² (None = no limit)
-MAX_PRICE: int = 1980           # Absolute monthly rent ceiling in €
+MAX_PRICE: int = 2000           # Absolute monthly rent ceiling in €
 MAX_PRICE_PER_SQM: float = 32.0 # Maximum rent per m² (€/m²)
 
 # Optional fine-grained filters (set to None / empty set to disable)
