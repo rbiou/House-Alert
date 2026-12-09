@@ -9,7 +9,7 @@ import asyncio
 import os
 
 from dotenv import load_dotenv
-from telegram import Bot, InputMediaPhoto
+from telegram import Bot, InputMediaPhoto, LinkPreviewOptions
 from telegram.error import NetworkError, RetryAfter, TimedOut
 
 from utils.utils import log
@@ -53,7 +53,12 @@ async def send_notification(content: str, images: list, _retries: int = 0) -> No
             ]
             await bot.send_media_group(chat_id=CHAT_ID, media=images_to_send)
         else:
-            await bot.send_message(chat_id=CHAT_ID, text=content)
+            await bot.send_message(
+                chat_id=CHAT_ID,
+                text=content,
+                parse_mode="Markdown",
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
 
     except RetryAfter as e:
         if _retries >= _MAX_RETRIES:

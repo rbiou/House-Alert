@@ -63,7 +63,7 @@ async def notify_cdc_results(conn: psycopg2.extensions.connection) -> None:
             price = price_tag.text.strip()
             raw_h3 = h3_tag.get_text(strip=True)
             size_match = re.search(r'(\d+)\s*m²', raw_h3)
-            size = int(size_match.group(1)) if size_match else 0
+            size = f'{size_match.group(1)} m²' if size_match else '0 m²'
             address = address_tag.text.strip()
             images = [img.get('src').strip() for img in house.find_all('img')]
 
