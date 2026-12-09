@@ -4,10 +4,12 @@ oralia.py
 Scraper for Oralia (administrateur de biens historique à Paris).
 """
 
+from io import BytesIO
 import re
 from traceback import print_exc
 
 import psycopg2.extensions
+import requests
 
 from utils.db import is_notified, mark_notified
 from utils.http import fetch
@@ -17,30 +19,47 @@ from utils.utils import check_price_in_range, log
 PROVIDER = 'Oralia'
 URL = 'https://oralia.fr/location/nos-biens-a-louer/ile-de-france/paris-75'
 _MAX_PAGES = 12
+_IMAGE_HEADERS = {
+    'User-Agent': 'Mozilla/5.0',
+    'Referer': 'https://oralia.fr/',
+}
 
 _RESIDENTIAL_KEYWORDS = ('appartement', 'studio', 'maison', 'duplex', 'loft', 'chambre')
 
 
-def _extract_detail_images(url: str, fallback_images: list[str]) -> list[str]:
-    """Fetch higher-resolution gallery images (w_700) from the Oralia detail page."""
-    images: list[str] = []
+def _extract_detail_images(url: str, fallback_urls: list[str]) -> list[BytesIO]:
+    """Fetch and download up to 10 high-resolution photos from the Oralia detail page.
+
+    Oralia's Cloudinary CDN enforces a ``Referer: https://oralia.fr/`` header and
+    returns HTTP 401 to Telegram's remote fetcher, so images are downloaded locally
+    and uploaded as multipart ``BytesIO`` payloads.
+    """
+    image_urls: list[str] = []
     seen: set[str] = set()
     try:
         detail_soup = fetch(url)
-        raw_html = str(detail_soup)
-        for candidate in re.findall(
-            r'https://res\.cloudinary\.com/evoriel/image/private/[^"\'\s<>]+w_700[^"\'\s<>]+',
-            raw_html,
-        ):
-            if candidate not in seen:
+        for img in detail_soup.find_all('img', class_='estate__img'):
+            candidate = (img.get('src') or img.get('data-src') or '').strip()
+            if candidate and candidate not in seen:
                 seen.add(candidate)
-                images.append(candidate)
-                if len(images) >= 10:
+                image_urls.append(candidate)
+                if len(image_urls) >= 10:
                     break
     except Exception:
         log(f'Could not fetch detail gallery on {url}', PROVIDER)
 
-    return images[:10] if images else fallback_images[:10]
+    if not image_urls:
+        image_urls = fallback_urls[:10]
+
+    downloaded: list[BytesIO] = []
+    for img_url in image_urls[:10]:
+        try:
+            resp = requests.get(img_url, headers=_IMAGE_HEADERS, timeout=10)
+            if resp.ok and resp.content:
+                downloaded.append(BytesIO(resp.content))
+        except requests.RequestException:
+            continue
+    return downloaded
 
 
 def _discover_max_page(soup) -> int:
