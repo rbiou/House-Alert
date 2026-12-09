@@ -18,10 +18,17 @@ from agencies.brews import notify_brews_results
 from agencies.ca import notify_ca_results
 from agencies.cattalanjohnson import notify_cattalanjohnson_results
 from agencies.cdc import PROVIDER as CDC_PROVIDER, URL as CDC_URL, notify_cdc_results
+from agencies.citya import notify_citya_results
 from agencies.concordia import notify_concordia_results
 from agencies.dupleix import notify_dupleix_results
+from agencies.etoile import notify_etoile_results
+from agencies.gestia import notify_gestia_results
 from agencies.gtf import notify_gtf_results
 from agencies.inli import PROVIDER as INLI_PROVIDER, URL as INLI_URL, notify_inli_results
+from agencies.oralia import notify_oralia_results
+from agencies.pgi import notify_pgi_results
+from agencies.pichet import notify_pichet_results
+from agencies.wizi import notify_wizi_results
 from utils.http import fetch
 from utils.notify import send_notification
 from utils.utils import check_price_in_range, log
@@ -36,6 +43,13 @@ async def scrape_all_agencies(conn: psycopg2.extensions.connection) -> None:
     await notify_ca_results(conn)
     await notify_brews_results(conn)
     await notify_dupleix_results(conn)
+    await notify_gestia_results(conn)
+    await notify_pichet_results(conn)
+    await notify_citya_results(conn)
+    await notify_oralia_results(conn)
+    await notify_etoile_results(conn)
+    await notify_pgi_results(conn)
+    await notify_wizi_results(conn)
 
 
 async def send_preview_samples() -> None:

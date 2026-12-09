@@ -49,9 +49,12 @@ def geocode_address(address: str) -> tuple[float, float, int] | None:
     if postcode_match:
         postcode = postcode_match.group(1)
         params["postcode"] = postcode
-        # If the string is only "Paris (75015)" / "Paris 75015", query the arrondissement
-        # directly so BAN returns the arrondissement centroid rather than Paris 1er.
+        # If the string is only "Paris (75015)" / "Paris 15e (75015)" / "Paris 75015",
+        # query the arrondissement directly so BAN returns the arrondissement centroid
+        # rather than Paris 1er or a spurious street like "Voie S/19".
         remainder = re.sub(r"\bparis\b", "", raw, flags=re.IGNORECASE)
+        remainder = re.sub(r"\b\d{1,2}\s*(?:er|ère|ème|e|è)\b", "", remainder, flags=re.IGNORECASE)
+        remainder = re.sub(r"\barrondissement\b", "", remainder, flags=re.IGNORECASE)
         remainder = re.sub(r"[\(\)\s,\-]*75\d{3}[\(\)\s,\-]*", "", remainder).strip()
         if not remainder:
             arr = int(postcode[-2:])
