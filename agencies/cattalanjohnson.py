@@ -49,7 +49,7 @@ class CattalanJohnsonScraper(AgencyScraper):
 
             href = link_tag["href"].strip()
             parts = [p for p in href.split("/") if p]
-            item_id = parts[-2] if len(parts) >= 2 else href.rsplit("/", 1)[-1]
+            item_id = parts[-1] if parts else href.rstrip("/").rsplit("/", 1)[-1]
             url = href if href.startswith("http") else f"https://www.cattalanjohnson.com{href}"
 
             price_tag = house.find("p", {"class": "prix"})

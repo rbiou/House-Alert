@@ -40,6 +40,18 @@ def ensure_schema(conn: psycopg2.extensions.connection) -> None:
     ALTER TABLE public.alert ADD COLUMN IF NOT EXISTS price_eur DOUBLE PRECISION;
     ALTER TABLE public.alert ADD COLUMN IF NOT EXISTS size_m2 DOUBLE PRECISION;
 
+    -- Backwards-compatibility: legacy public.alert tables created without a composite
+    -- PRIMARY KEY / UNIQUE constraint need a unique index on (unique_id, provider)
+    -- for ON CONFLICT upserts. Deduplicate any legacy duplicates first.
+    DELETE FROM public.alert a
+    USING public.alert b
+    WHERE a.ctid > b.ctid
+      AND a.unique_id = b.unique_id
+      AND a.provider = b.provider;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_unique_id_provider
+        ON public.alert (unique_id, provider);
+
     CREATE TABLE IF NOT EXISTS public.scraper_run (
         id                SERIAL    PRIMARY KEY,
         provider          TEXT      NOT NULL,
