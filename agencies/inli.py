@@ -77,21 +77,27 @@ async def notify_inli_results(conn: psycopg2.extensions.connection) -> None:
                     if size_match:
                         size = size_match.group(1).replace(',', '.') + ' m²'
 
-            # FRAGILE: images are in <div class="advert-page-images"> on the detail page
+            # FRAGILE: images are in <img class="advert-carousel-image"> on the detail page
             # Images are fetched via the `requests` library (not urllib) to get binary content for Telegram
             house_details = fetch(url)
             postal_match = re.search(r'\b(75\d{3})\b', url)
             address = f'Paris ({postal_match.group(1)})' if postal_match else 'Paris'
 
-            images_div = house_details.find('div', {'class': 'advert-page-images'})
+            img_tags = house_details.find_all('img', class_='advert-carousel-image')
+            if not img_tags:
+                images_div = house_details.find('div', {'class': 'advert-page-images'})
+                img_tags = images_div.find_all('img') if images_div else []
+
             images = []
-            if images_div:
-                for img_tag in images_div.find_all('img')[:3]:
-                    src = img_tag.get('src', '').strip()
-                    if src:
-                        r = requests.get(src)
+            for img_tag in img_tags[:5]:
+                src = img_tag.get('src', '').strip()
+                if src:
+                    try:
+                        r = requests.get(src, headers={'User-Agent': 'Mozilla/5.0'}, timeout=10)
                         if r.ok:
                             images.append(BytesIO(r.content))
+                    except requests.RequestException:
+                        pass
 
             if check_price_in_range(price, size):
                 log(f"New listing: {PROVIDER} - {address} - {size} - {price} => {url}", domain=PROVIDER)

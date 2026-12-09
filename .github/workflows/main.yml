@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '*/10 * * * *'  # Every 10 minutes
   workflow_dispatch:  # Allows manual trigger from the GitHub Actions UI
+    inputs:
+      preview:
+        description: 'Send 3 live sample notifications without touching the DB'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   run:
@@ -29,4 +35,9 @@ jobs:
           DB_URI: ${{ secrets.DB_URI }}
           TELEGRAM_KEY: ${{ secrets.TELEGRAM_KEY }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-        run: python main.py
+        run: |
+          if [ "${{ inputs.preview }}" = "true" ]; then
+            python main.py --preview
+          else
+            python main.py
+          fi

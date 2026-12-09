@@ -2,8 +2,8 @@
 notify.py
 
 Telegram notification logic using Telegram Bot API 10.2+ Rich Messages
-(`sendRichMessage`), with integrated address minimap, photo collage, compact
-specs table, and styled action buttons.
+(`sendRichMessage`), with a prominent agency heading, swipeable photo carousel,
+clean blockquote summary, embedded minimap, and full-width primary CTA button.
 """
 
 from __future__ import annotations
@@ -12,12 +12,10 @@ import asyncio
 import html
 import json
 import os
-import urllib.parse
 
 from dotenv import load_dotenv
 import requests
 
-from utils.constants import GOOGLE_MAPS_URL
 from utils.geocode import geocode_address
 from utils.utils import log, parse_price, parse_size
 
@@ -32,9 +30,10 @@ if not TELEGRAM_KEY or not CHAT_ID:
 
 _API_BASE = f"https://api.telegram.org/bot{TELEGRAM_KEY}"
 _MAX_RETRIES = 3
+_MAX_PHOTOS = 5
 _REQUEST_TIMEOUT = 30
 _MAP_WIDTH = 600
-_MAP_HEIGHT = 220
+_MAP_HEIGHT = 200
 
 
 def _detect_image_meta(data: bytes, name: str) -> tuple[str, bytes, str]:
@@ -47,15 +46,24 @@ def _detect_image_meta(data: bytes, name: str) -> tuple[str, bytes, str]:
 
 
 def _format_price_per_sqm(price: float | str, size: float | str) -> str | None:
-    """Compute French-formatted price per m² (e.g. '17,5 €'), or None if unavailable."""
+    """Compute French-formatted price per m² (e.g. '17,5 €/m²'), or None if unavailable."""
     try:
         price_val = parse_price(price)
         size_val = parse_size(size)
         if price_val > 0 and size_val > 0:
-            return f"{price_val / size_val:.1f}".replace(".", ",") + " €"
+            return f"{price_val / size_val:.1f}".replace(".", ",") + " €/m²"
     except (ValueError, TypeError, ZeroDivisionError):
         pass
     return None
+
+
+def _build_reply_markup(url: str) -> dict:
+    """Build a full-width primary CTA inline keyboard button attached below the card."""
+    return {
+        "inline_keyboard": [
+            [{"text": "Voir l'annonce", "style": "primary", "url": url}]
+        ]
+    }
 
 
 def build_rich_message(
@@ -66,28 +74,27 @@ def build_rich_message(
     url: str,
     images: list | None = None,
     coords: tuple[float, float, int] | None = None,
-) -> tuple[dict, list[tuple[str, object]]]:
-    """Build an ``InputRichMessage`` block payload and list of binary uploads.
+) -> tuple[dict, dict, list[tuple[str, object]]]:
+    """Build an ``InputRichMessage``, ``reply_markup``, and binary upload list.
 
     Layout (top to bottom):
-      1. Section heading: ``🆕 <provider> — <address>``
-      2. Photo block (single photo) or collage (2–3 photos), omitted if none
-      3. Compact bordered table: Prix | Surface | €/m²
-      4. Embedded minimap when coordinates are available
-      5. Styled action button row: primary listing CTA + Google Maps button
+      1. Large H1 heading: ``🆕 <provider>``
+      2. Single photo or swipeable ``slideshow`` carousel (up to 5 photos)
+      3. Clean ``blockquote`` with price, surface (€/m²), and location
+      4. Compact embedded minimap when coordinates are available
+      5. Full-width centered primary button (``Voir l'annonce``) via ``reply_markup``
     """
-    maps_url = GOOGLE_MAPS_URL.format(address_link=urllib.parse.quote(address, safe="/"))
     blocks: list[dict] = [
         {
             "type": "heading",
-            "text": f"🆕 {provider} — {address}",
-            "size": 3,
+            "text": f"🆕 {provider}",
+            "size": 1,
         }
     ]
 
     uploads: list[tuple[str, object]] = []
     photo_blocks: list[dict] = []
-    for idx, image in enumerate((images or [])[:3]):
+    for idx, image in enumerate((images or [])[:_MAX_PHOTOS]):
         if hasattr(image, "read"):
             attach_name = f"photo_{idx}"
             uploads.append((attach_name, image))
@@ -101,26 +108,24 @@ def build_rich_message(
     if len(photo_blocks) == 1:
         blocks.append(photo_blocks[0])
     elif len(photo_blocks) >= 2:
-        blocks.append({"type": "collage", "blocks": photo_blocks})
+        blocks.append({"type": "slideshow", "blocks": photo_blocks})
 
-    header_row: list[dict] = [
-        {"text": "💶 Prix", "is_header": True, "align": "center", "valign": "middle"},
-        {"text": "📐 Surface", "is_header": True, "align": "center", "valign": "middle"},
-    ]
-    value_row: list[dict] = [
-        {"text": {"type": "bold", "text": str(price)}, "align": "center", "valign": "middle"},
-        {"text": {"type": "bold", "text": str(size)}, "align": "center", "valign": "middle"},
+    specs_line: list[str | dict] = [
+        "💶 ",
+        {"type": "bold", "text": str(price)},
+        "  ·  📐 ",
+        {"type": "bold", "text": str(size)},
     ]
     price_per_sqm = _format_price_per_sqm(price, size)
     if price_per_sqm:
-        header_row.append({"text": "📊 €/m²", "is_header": True, "align": "center", "valign": "middle"})
-        value_row.append({"text": {"type": "bold", "text": price_per_sqm}, "align": "center", "valign": "middle"})
+        specs_line.append(f"  ({price_per_sqm})")
 
     blocks.append({
-        "type": "table",
-        "cells": [header_row, value_row],
-        "is_bordered": True,
-        "is_compact": True,
+        "type": "blockquote",
+        "blocks": [
+            {"type": "paragraph", "text": specs_line},
+            {"type": "paragraph", "text": f"📍 {address}"},
+        ],
     })
 
     if coords is not None:
@@ -131,19 +136,9 @@ def build_rich_message(
             "zoom": zoom,
             "width": _MAP_WIDTH,
             "height": _MAP_HEIGHT,
-            "caption": {"text": f"📍 {address}"},
         })
 
-    blocks.append({
-        "type": "buttons",
-        "align": "left",
-        "buttons": [
-            {"text": "🔗 Voir l'annonce", "style": "primary", "url": url},
-            {"text": "📍 Google Maps", "url": maps_url},
-        ],
-    })
-
-    return ({"blocks": blocks}, uploads)
+    return ({"blocks": blocks}, _build_reply_markup(url), uploads)
 
 
 def _post_telegram(method: str, payload: dict, uploads: list[tuple[str, object]] | None = None) -> requests.Response:
@@ -216,18 +211,17 @@ async def _send_html_fallback(
     price: str | float,
     url: str,
 ) -> None:
-    """Fallback to standard HTML sendMessage + styled inline buttons if sendRichMessage fails."""
-    maps_url = GOOGLE_MAPS_URL.format(address_link=urllib.parse.quote(address, safe="/"))
+    """Fallback to standard HTML sendMessage + full-width primary button if sendRichMessage fails."""
     price_per_sqm = _format_price_per_sqm(price, size)
-    price_line = f"💶 <b>{html.escape(str(price))}</b>"
+    specs_line = f"💶 <b>{html.escape(str(price))}</b>  ·  📐 <b>{html.escape(str(size))}</b>"
     if price_per_sqm:
-        price_line += f" ({html.escape(price_per_sqm)}/m²)"
+        specs_line += f"  ({html.escape(price_per_sqm)})"
 
     text = (
-        f"<b>🆕 {html.escape(provider)} — {html.escape(address)}</b>\n\n"
+        f"<b>🆕 {html.escape(provider)}</b>\n\n"
         f"<blockquote>"
-        f"{price_line}\n"
-        f"📐 <b>{html.escape(str(size))}</b>"
+        f"{specs_line}\n"
+        f"📍 {html.escape(address)}"
         f"</blockquote>"
     )
     payload = {
@@ -235,14 +229,7 @@ async def _send_html_fallback(
         "text": text,
         "parse_mode": "HTML",
         "link_preview_options": {"is_disabled": True},
-        "reply_markup": {
-            "inline_keyboard": [
-                [
-                    {"text": "🔗 Voir l'annonce", "style": "primary", "url": url},
-                    {"text": "📍 Google Maps", "url": maps_url},
-                ]
-            ]
-        },
+        "reply_markup": _build_reply_markup(url),
     }
     ok, status, err = await _send_with_retries("sendMessage", payload)
     if not ok:
@@ -259,15 +246,14 @@ async def send_notification(
 ) -> None:
     """Send a Telegram Rich Message alert for a new real estate listing.
 
-    Includes an optional photo collage (up to 3 images), a compact price/size
-    table, an embedded address minimap when geocodable, and action buttons.
-    Falls back cleanly to photo-less Rich Message or HTML ``sendMessage`` on
-    API errors so alerts are never silently dropped.
+    Includes an agency heading, optional swipeable photo carousel (up to 5
+    images), a compact blockquote summary, an embedded minimap when geocodable,
+    and a full-width primary button to open the listing.
     """
     log("Notifying user about a new listing", "Telegram")
     coords = await asyncio.to_thread(geocode_address, address)
 
-    rich_message, uploads = build_rich_message(
+    rich_message, reply_markup, uploads = build_rich_message(
         provider=provider,
         address=address,
         size=size,
@@ -278,7 +264,7 @@ async def send_notification(
     )
     ok, status, err = await _send_with_retries(
         "sendRichMessage",
-        {"chat_id": CHAT_ID, "rich_message": rich_message},
+        {"chat_id": CHAT_ID, "rich_message": rich_message, "reply_markup": reply_markup},
         uploads=uploads,
     )
     if ok:
@@ -287,7 +273,7 @@ async def send_notification(
     # If a remote agency image failed Telegram's fetch, retry the Rich Message without photos
     if status == 400 and images:
         log(f"sendRichMessage failed with photos ({err}) — retrying without photos", "Telegram")
-        rich_no_img, _ = build_rich_message(
+        rich_no_img, reply_markup, _ = build_rich_message(
             provider=provider,
             address=address,
             size=size,
@@ -298,7 +284,7 @@ async def send_notification(
         )
         ok, status, err = await _send_with_retries(
             "sendRichMessage",
-            {"chat_id": CHAT_ID, "rich_message": rich_no_img},
+            {"chat_id": CHAT_ID, "rich_message": rich_no_img, "reply_markup": reply_markup},
         )
         if ok:
             return
