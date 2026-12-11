@@ -6,6 +6,7 @@ Scraper for Agence Concordia (administrateur de biens parisien).
 
 from __future__ import annotations
 
+import asyncio
 import re
 
 import httpx
@@ -25,6 +26,39 @@ from utils.utils import log
 
 PROVIDER = "CONCORDIA"
 URL = "https://agenceconcordia.com/nos-appartements-a-la-location/"
+_TELEGRAM_REMOTE_URL_MAX_BYTES = 4_800_000
+
+
+async def _resolve_concordia_photo(client: httpx.AsyncClient, raw_url: str) -> str:
+    """Resolve a Concordia thumbnail URL to a Telegram-friendly HD photo URL.
+
+    Concordia's WordPress uploads often store multi-megabyte raw camera photos
+    (> 5 MB, which Telegram rejects for remote URL fetches) alongside a
+    WordPress ``-scaled.<ext>`` HD version (~500 KB–1 MB). Prefer ``-scaled``
+    when available, otherwise keep the original if under Telegram's 5 MB URL cap.
+    """
+    orig_url = re.sub(r"-\d+x\d+\.", ".", raw_url)
+    scaled_url = re.sub(r"(\.[^.?#]+)(?=[?#]|$)", r"-scaled\1", orig_url)
+
+    if scaled_url != orig_url:
+        try:
+            resp = await client.head(scaled_url, timeout=6.0)
+            if resp.is_success:
+                return scaled_url
+        except httpx.HTTPError:
+            pass
+
+    if orig_url != raw_url:
+        try:
+            resp = await client.head(orig_url, timeout=6.0)
+            if resp.is_success:
+                size_hdr = resp.headers.get("content-length")
+                if not size_hdr or (size_hdr.isdigit() and int(size_hdr) <= _TELEGRAM_REMOTE_URL_MAX_BYTES):
+                    return orig_url
+        except httpx.HTTPError:
+            pass
+
+    return raw_url
 
 
 class ConcordiaScraper(AgencyScraper):
@@ -92,13 +126,21 @@ class ConcordiaScraper(AgencyScraper):
         apply_extracted_metadata(listing, detail_text)
 
         gallery = detail_soup.find("div", {"class": "gallery_wrapper"})
-        images: list[str] = []
+        raw_urls: list[str] = []
+        seen: set[str] = set()
         if gallery:
             for div in gallery.find_all("div", class_="image_gallery"):
                 style = div.get("style", "")
                 if "(" in style and ")" in style:
                     img_url = style.split("(")[1].split(")")[0].strip("'\" ")
-                    images.append(re.sub(r"-\d+x\d+\.", ".", img_url))
+                    if img_url and img_url not in seen:
+                        seen.add(img_url)
+                        raw_urls.append(img_url)
+                        if len(raw_urls) >= 10:
+                            break
 
-        listing.images = images[:10]
+        if raw_urls:
+            listing.images = list(
+                await asyncio.gather(*(_resolve_concordia_photo(client, u) for u in raw_urls))
+            )
         return listing

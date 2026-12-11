@@ -22,6 +22,7 @@ from dotenv import load_dotenv
 import httpx
 
 from utils.geocode import format_nearest_metro, geocode_address
+from utils.http import DEFAULT_USER_AGENT, download_images
 from utils.models import Listing
 from utils.parsing import parse_price, parse_size
 from utils.utils import log
@@ -351,6 +352,9 @@ async def send_notification(
     rich_message, reply_markup, uploads = build_rich_message(
         listing, coords=coords, include_images=True
     )
+    remote_urls = [img.strip() for img in (listing.images or [])[:_MAX_PHOTOS] if isinstance(img, str) and img.strip()]
+    multipart_fallback: tuple[dict, dict, list[tuple[str, object]]] | None = None
+    multipart_attempted = False
 
     any_delivered = False
     for chat_id in chat_ids:
@@ -365,7 +369,59 @@ async def send_notification(
             any_delivered = True
             continue
 
-        # If a remote agency image failed Telegram's fetch, retry Rich Message without photos
+        # If Telegram's remote fetcher failed (e.g. >5 MB photo, hotlink/Referer block, or a 404 in the gallery),
+        # download valid photos locally and retry sendRichMessage as multipart upload (10 MB/photo limit).
+        if status == 400 and remote_urls:
+            if not multipart_attempted:
+                multipart_attempted = True
+                log(
+                    f"sendRichMessage failed with remote photos ({err}) — downloading locally for multipart upload",
+                    "Telegram",
+                )
+                downloaded = await download_images(
+                    client,
+                    remote_urls,
+                    headers={"User-Agent": DEFAULT_USER_AGENT, "Referer": listing.url},
+                    limit=_MAX_PHOTOS,
+                )
+                if downloaded:
+                    downloaded_listing = Listing(
+                        item_id=listing.item_id,
+                        provider=listing.provider,
+                        url=listing.url,
+                        address=listing.address,
+                        size=listing.size,
+                        price=listing.price,
+                        price_eur=listing.price_eur,
+                        size_m2=listing.size_m2,
+                        images=downloaded,
+                        arrondissement=listing.arrondissement,
+                        rooms=listing.rooms,
+                        furnished=listing.furnished,
+                        floor=listing.floor,
+                        has_elevator=listing.has_elevator,
+                        dpe=listing.dpe,
+                        charges_included=listing.charges_included,
+                        coords=coords,
+                    )
+                    multipart_fallback = build_rich_message(
+                        downloaded_listing, coords=coords, include_images=True
+                    )
+
+            if multipart_fallback is not None:
+                mp_rich, mp_markup, mp_uploads = multipart_fallback
+                ok, status, err = await _send_with_retries(
+                    client,
+                    token,
+                    "sendRichMessage",
+                    {"chat_id": chat_id, "rich_message": mp_rich, "reply_markup": mp_markup},
+                    uploads=mp_uploads,
+                )
+                if ok:
+                    any_delivered = True
+                    continue
+
+        # Final Rich Message attempt without photos
         if status == 400 and listing.images:
             log(f"sendRichMessage failed with photos ({err}) — retrying without photos", "Telegram")
             rich_no_img, reply_markup, _ = build_rich_message(

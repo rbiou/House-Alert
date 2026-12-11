@@ -114,27 +114,56 @@ async def fetch_json(
     return response.json()
 
 
+_MAX_IMAGE_BYTES = 9_500_000        # Telegram multipart photo limit is 10 MB
+_MAX_TOTAL_UPLOAD_BYTES = 45_000_000  # Telegram Bot API request limit is 50 MB
+
+
+def _is_valid_image_bytes(data: bytes) -> bool:
+    """Return True if *data* starts with JPEG, PNG, or WEBP magic bytes."""
+    if len(data) < 12:
+        return False
+    return (
+        data.startswith(b"\xff\xd8\xff")
+        or data.startswith(b"\x89PNG\r\n\x1a\n")
+        or (data.startswith(b"RIFF") and data[8:12] == b"WEBP")
+    )
+
+
 async def download_images(
     client: httpx.AsyncClient,
     urls: list[str],
     *,
     headers: dict[str, str] | None = None,
     limit: int = 10,
-    timeout: float = 10.0,
+    timeout: float = 12.0,
 ) -> list[BytesIO]:
-    """Download up to *limit* images concurrently as ``BytesIO`` payloads for Telegram upload."""
+    """Download up to *limit* valid images concurrently as ``BytesIO`` payloads for Telegram."""
     targets = [u.strip() for u in urls[:limit] if isinstance(u, str) and u.strip()]
     if not targets:
         return []
 
-    async def _one(img_url: str) -> BytesIO | None:
+    async def _one(img_url: str) -> bytes | None:
         try:
             resp = await client.get(img_url, headers=headers, timeout=timeout)
-            if resp.is_success and resp.content:
-                return BytesIO(resp.content)
+            if (
+                resp.is_success
+                and resp.content
+                and len(resp.content) <= _MAX_IMAGE_BYTES
+                and _is_valid_image_bytes(resp.content)
+            ):
+                return resp.content
         except httpx.HTTPError:
             return None
         return None
 
     results = await asyncio.gather(*(_one(u) for u in targets))
-    return [buf for buf in results if buf is not None]
+    buffers: list[BytesIO] = []
+    total_bytes = 0
+    for data in results:
+        if data is None:
+            continue
+        if total_bytes + len(data) > _MAX_TOTAL_UPLOAD_BYTES:
+            continue
+        total_bytes += len(data)
+        buffers.append(BytesIO(data))
+    return buffers
