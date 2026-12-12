@@ -170,6 +170,25 @@ def extract_size_m2(text: str) -> float:
     return parse_size(match.group(1))
 
 
+_PRICE_EUR_RE = re.compile(
+    r"(?<!\d)("
+    r"\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?"
+    r"|\d{1,3}(?:[\s\u00a0\u202f]\d{3})+(?:[.,]\d{1,2})?"
+    r"|\d+(?:[.,]\d{1,2})?"
+    r")\s*€"
+)
+
+
+def extract_price_eur(text: str) -> float:
+    """Extract a Euro amount from free text (e.g. '2 368,12 €', '868,40 €', '1 550 €')."""
+    if not text:
+        return 0.0
+    match = _PRICE_EUR_RE.search(text)
+    if not match:
+        return 0.0
+    return parse_price(match.group(1))
+
+
 def format_price(price_eur: float) -> str:
     """Format a numeric rent cleanly in French (e.g. '1 450 €' or '1 450,50 €')."""
     if price_eur <= 0:

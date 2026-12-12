@@ -15,6 +15,7 @@ from utils.http import fetch_soup
 from utils.models import Listing
 from utils.parsing import (
     apply_extracted_metadata,
+    extract_price_eur,
     extract_size_m2,
     format_paris_address,
     format_price,
@@ -59,12 +60,9 @@ class CityaScraper(AgencyScraper):
             item_id = (card.get("data-itemid") or href.rstrip("/").rsplit("/", 1)[-1]).strip()
 
             raw_price = (card.get("data-price") or "").strip()
-            if not raw_price:
-                pm = re.search(r"(\d[\d\s\u00a0\u202f]*€)", card_text)
-                if not pm:
-                    continue
-                raw_price = pm.group(1)
-            price_eur = parse_price(raw_price)
+            price_eur = parse_price(raw_price) if raw_price else extract_price_eur(card_text)
+            if price_eur <= 0:
+                continue
 
             item_name = card.get("data-itemname") or card_text
             size_m2 = extract_size_m2(item_name) or extract_size_m2(card_text)

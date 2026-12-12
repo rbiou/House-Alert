@@ -15,12 +15,12 @@ from utils.http import fetch_soup
 from utils.models import Listing
 from utils.parsing import (
     apply_extracted_metadata,
+    extract_price_eur,
     extract_size_m2,
     format_paris_address,
     format_price,
     format_size,
     is_non_residential,
-    parse_price,
 )
 from utils.utils import log
 
@@ -67,10 +67,7 @@ class ImmopolisScraper(AgencyScraper):
                 if not address:
                     continue
 
-                price_match = re.search(r"(\d[\d\s\u00a0\u202f]*€)", card_text)
-                if not price_match:
-                    continue
-                price_eur = parse_price(price_match.group(1))
+                price_eur = extract_price_eur(card_text)
                 size_m2 = extract_size_m2(card_text)
                 if price_eur <= 0 or size_m2 <= 0:
                     continue
