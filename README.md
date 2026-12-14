@@ -26,7 +26,7 @@
 
 ```mermaid
 flowchart LR
-    GHA["GitHub Actions<br/>(cron */10 min)"] --> CMD["Telegram Commands<br/>(/status /pause /resume)"]
+    GHA["GitHub Actions<br/>(VPS trigger */5 min)"] --> CMD["Telegram Commands<br/>(/status /pause /resume)"]
     CMD --> SCRAPE["18 Async Scrapers<br/>(httpx + Semaphore)"]
     SCRAPE --> CACHE["Bulk DB Cache<br/>(notified & skipped)"]
     CACHE --> FILTER["Continuous Criteria<br/>& Metadata Filters"]
@@ -196,7 +196,7 @@ When an anomaly is detected, House-Alert sends a warning on Telegram (throttled 
 ## ⚙️ GitHub Actions
 
 The workflow at [`.github/workflows/main.yml`](.github/workflows/main.yml):
-- Runs every **10 minutes** (`*/10 * * * *`) on `ubuntu-latest` with **Python 3.13** and pip caching.
+- Triggered every **5 minutes** via `workflow_dispatch` from an external VPS `systemd` timer (avoiding GitHub Actions `schedule` delays) on `ubuntu-latest` with **Python 3.13**, pip caching, and a `concurrency` guard (`cancel-in-progress: false`).
 - Supports manual `workflow_dispatch` triggers with 4 inputs:
   - `preview` (boolean) — send up to 3 sample Rich Messages without DB writes
   - `dry_run` (boolean) — inspect matches in logs without DB or Telegram
@@ -243,7 +243,7 @@ python main.py --dry-run --agency myagency
 House-Alert/
 ├── .github/
 │   └── workflows/
-│       └── main.yml             # Scheduled cron (*/10) & manual dispatch workflow
+│       └── main.yml             # External 5-min VPS dispatch & manual workflow
 ├── agencies/
 │   ├── __init__.py              # Central registry of all 18 scrapers
 │   ├── base.py                  # AgencyScraper abstract contract

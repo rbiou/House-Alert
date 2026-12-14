@@ -111,7 +111,7 @@ async def process_telegram_commands(
                 "• /criteria — Afficher les critères actifs\n"
                 "• /pause — Suspendre les alertes\n"
                 "• /resume — Reprendre les alertes\n\n"
-                "<i>Les commandes sont traitées à chaque exécution planifiée (toutes les 10 min).</i>"
+                "<i>Les commandes sont traitées à chaque exécution planifiée (toutes les 5 min).</i>"
             )
             await send_html_message(client, help_text, chat_ids=[chat_id])
 
