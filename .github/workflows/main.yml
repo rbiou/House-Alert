@@ -1,9 +1,9 @@
 name: Run House-Alert
 
 on:
-  schedule:
-    - cron: '*/10 * * * *'  # Every 10 minutes
-  workflow_dispatch:  # Manual trigger from the GitHub Actions UI
+  # Triggered every 5 minutes via workflow_dispatch from an external VPS systemd timer
+  # (and manually from the GitHub Actions UI).
+  workflow_dispatch:
     inputs:
       preview:
         description: 'Send up to 3 live sample notifications without touching the DB'
@@ -25,6 +25,13 @@ on:
         required: false
         default: ''
         type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: house-alert-run
+  cancel-in-progress: false
 
 jobs:
   run:
