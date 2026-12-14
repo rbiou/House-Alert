@@ -1,8 +1,8 @@
 name: Run House-Alert
 
 on:
-  # Triggered every 5 minutes via workflow_dispatch from an external VPS systemd timer
-  # (and manually from the GitHub Actions UI).
+  # Triggered every 5 minutes (08:00–22:00 Europe/Paris) via workflow_dispatch
+  # from an external VPS systemd timer (and manually from the GitHub Actions UI).
   workflow_dispatch:
     inputs:
       preview:
